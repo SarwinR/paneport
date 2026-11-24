@@ -32,11 +32,11 @@ pub fn spawn(
     let name = shared.name.clone();
     let _ = thread::Builder::new().name(format!("decoder: {name}")).spawn(move || {
         if let Err(e) = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() } {
-            eprintln!("{name}: couldn't start COM: {e}");
+            log!("{name}: couldn't start COM: {e}");
             return;
         }
         if let Err(e) = unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) } {
-            eprintln!("{name}: couldn't start Media Foundation: {e}");
+            log!("{name}: couldn't start Media Foundation: {e}");
             return;
         }
         match H264Decoder::new(width, height) {
@@ -57,14 +57,14 @@ pub fn spawn(
                             }
                         }
                         Err(e) => {
-                            eprintln!("{name}: decoding failed ({e}); asking for a keyframe");
+                            log!("{name}: decoding failed ({e}); asking for a keyframe");
                             waiting_for_keyframe = true;
                             let _ = outbox.send("k".to_string());
                         }
                     }
                 }
             }
-            Err(e) => eprintln!("{name}: couldn't create the H.264 decoder: {e}"),
+            Err(e) => log!("{name}: couldn't create the H.264 decoder: {e}"),
         }
         unsafe {
             let _ = MFShutdown();

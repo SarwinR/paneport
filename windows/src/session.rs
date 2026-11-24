@@ -2,19 +2,25 @@
 //!
 //! network thread ── encoded frames ──▶ decoder thread ── decoded frames ──┐
 //!       └──────────── pointer position and image ─────────────────────────┴▶ render thread
+//!
+//! Every connection starts with the Mac's challenge, which the network thread answers with
+//! proof that this PC is paired; after that, everything is encrypted (crate::crypto).
 
 use crate::api::{DisplayInfo, Hello, PointerShapeMessage};
+use crate::crypto::{self, SecureChannel, KIND_FRAME, KIND_TEXT};
 use crate::decoder;
+use crate::monitors::Monitor;
 use crate::protocol::{
     average, best_offset, clock_sample, parse_frame, parse_pointer_position, ping, ClockSample, PointerPosition,
     StatsSummary, PROTOCOL_VERSION,
 };
 use crate::renderer::Renderer;
+use crate::screen::Screen;
 use base64::Engine as _;
 use std::io::ErrorKind;
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -25,8 +31,8 @@ const MAX_DECODER_BACKLOG: usize = 3;
 /// How long a read waits before the loop sends pings, stats and keyframe requests.
 const READ_TIMEOUT: Duration = Duration::from_millis(4);
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
-/// Latency is printed to the console this often.
-const PRINT_EVERY_SECONDS: u32 = 5;
+/// How often the render thread handles window messages when no video arrives.
+const IDLE_WAKEUP: Duration = Duration::from_millis(15);
 
 /// Milliseconds since the app started; every local time uses this clock.
 pub fn now_ms() -> f64 {
@@ -91,52 +97,126 @@ pub struct StatsWindow {
     pub drops: u32,
 }
 
-/// State shared by one display's threads.
+/// State shared by one display's threads and the window app.
 pub struct Shared {
     pub name: String,
     pub stats: Mutex<StatsWindow>,
     /// Mac clock minus local clock, in milliseconds, once known.
     pub clock_offset: Mutex<Option<f64>>,
+    /// What the stream is doing, for the window app ("connecting…", "showing").
+    pub status: Mutex<String>,
+    /// The last second's measurements, for the window app.
+    pub latest: Mutex<Option<StatsSummary>>,
+    /// The Mac doesn't know this PC (any more); it needs pairing again.
+    pub unpaired: AtomicBool,
+    /// Set to end the stream; its threads and window close soon after.
+    pub stop: AtomicBool,
 }
 
 impl Shared {
     fn offset(&self) -> Option<f64> {
         *self.clock_offset.lock().unwrap()
     }
+
+    fn set_status(&self, status: impl Into<String>) {
+        *self.status.lock().unwrap() = status.into();
+    }
+
+    fn stopping(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
 }
 
-/// Starts streaming `display` into the window `hwnd`.
-pub fn start(display: DisplayInfo, mac_host: String, hwnd: isize, vsync: bool) {
+/// What the network thread needs to prove this PC is paired.
+#[derive(Clone)]
+pub struct Credentials {
+    pub device: String,
+    pub secret: Vec<u8>,
+}
+
+/// A running stream. Dropping it stops the stream.
+pub struct Session {
+    pub shared: Arc<Shared>,
+}
+
+impl Session {
+    pub fn stop(&self) {
+        self.shared.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Starts showing `display` fullscreen on `monitor`.
+pub fn start(
+    display: DisplayInfo,
+    mac_host: String,
+    monitor: Monitor,
+    vsync: bool,
+    credentials: Credentials,
+) -> Session {
     let shared = Arc::new(Shared {
         name: display.name.clone(),
         stats: Mutex::new(StatsWindow::default()),
         clock_offset: Mutex::new(None),
+        status: Mutex::new("connecting…".into()),
+        latest: Mutex::new(None),
+        unpaired: AtomicBool::new(false),
+        stop: AtomicBool::new(false),
     });
     let (render_tx, render_rx) = mpsc::channel();
 
     let render_shared = shared.clone();
+    let title = format!("Paneport – {}", display.name);
     let _ = thread::Builder::new()
         .name(format!("render: {}", display.name))
-        .spawn(move || render_loop(hwnd, vsync, render_rx, render_shared));
+        .spawn(move || render_loop(&monitor, &title, vsync, render_rx, render_shared));
 
+    let network_shared = shared.clone();
     let _ = thread::Builder::new()
         .name(format!("network: {}", display.name))
-        .spawn(move || network_loop(display, mac_host, shared, render_tx));
+        .spawn(move || network_loop(display, mac_host, credentials, network_shared, render_tx));
+    Session { shared }
 }
 
 // MARK: - Rendering
 
-fn render_loop(hwnd: isize, vsync: bool, events: Receiver<RenderEvent>, shared: Arc<Shared>) {
-    let mut renderer = match Renderer::new(hwnd, vsync) {
+fn render_loop(monitor: &Monitor, title: &str, vsync: bool, events: Receiver<RenderEvent>, shared: Arc<Shared>) {
+    let screen = match Screen::open(monitor, title) {
+        Ok(screen) => screen,
+        Err(e) => {
+            log!("{}: couldn't open a window on {}: {e}", shared.name, monitor.device);
+            shared.set_status(format!("couldn't open a window: {e}"));
+            shared.stop.store(true, Ordering::SeqCst);
+            return;
+        }
+    };
+    // Declared after `screen`, so it's dropped first: graphics go before their window.
+    let mut renderer = match Renderer::new(screen.handle(), vsync) {
         Ok(renderer) => renderer,
         Err(e) => {
-            eprintln!("{}: couldn't set up graphics: {e}", shared.name);
+            log!("{}: couldn't set up graphics: {e}", shared.name);
+            shared.set_status(format!("couldn't set up graphics: {e}"));
+            shared.stop.store(true, Ordering::SeqCst);
             return;
         }
     };
     let _ = renderer.present();
 
-    while let Ok(first) = events.recv() {
+    loop {
+        screen.pump();
+        if shared.stopping() {
+            return;
+        }
+        let first = match events.recv_timeout(IDLE_WAKEUP) {
+            Ok(event) => event,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
         // Handle everything that's waiting, then draw once.
         let mut frame_timing = None;
         let mut pointer_micros = None;
@@ -144,7 +224,7 @@ fn render_loop(hwnd: isize, vsync: bool, events: Receiver<RenderEvent>, shared: 
             match event {
                 RenderEvent::Video(frame) => {
                     if let Err(e) = renderer.upload_video(&frame) {
-                        eprintln!("{}: couldn't upload a frame: {e}", shared.name);
+                        log!("{}: couldn't upload a frame: {e}", shared.name);
                         continue;
                     }
                     frame_timing = frame.timing.map(|t| (t, frame.decoded_ms));
@@ -157,13 +237,15 @@ fn render_loop(hwnd: isize, vsync: bool, events: Receiver<RenderEvent>, shared: 
                 }
                 RenderEvent::PointerImage(image) => {
                     if let Err(e) = renderer.set_pointer_image(&image) {
-                        eprintln!("{}: couldn't load the pointer image: {e}", shared.name);
+                        log!("{}: couldn't load the pointer image: {e}", shared.name);
                     }
                 }
             }
         }
         if let Err(e) = renderer.present() {
-            eprintln!("{}: drawing failed: {e}", shared.name);
+            log!("{}: drawing failed: {e}", shared.name);
+            shared.set_status(format!("drawing failed: {e}"));
+            shared.stop.store(true, Ordering::SeqCst);
             return;
         }
         record_presentation(&shared, frame_timing, pointer_micros, now_ms());
@@ -200,25 +282,56 @@ enum StreamEnd {
     Retry(String),
     /// Retrying won't help.
     Stop(String),
+    /// The Mac doesn't know this PC.
+    Unpaired,
+    /// The window app stopped the stream.
+    Stopped,
 }
 
-fn network_loop(display: DisplayInfo, mac_host: String, shared: Arc<Shared>, render: Sender<RenderEvent>) {
+fn network_loop(
+    display: DisplayInfo,
+    mac_host: String,
+    credentials: Credentials,
+    shared: Arc<Shared>,
+    render: Sender<RenderEvent>,
+) {
     loop {
-        match stream_display(&display, &mac_host, &shared, &render) {
+        match stream_display(&display, &mac_host, &credentials, &shared, &render) {
             StreamEnd::Retry(reason) => {
-                eprintln!("{}: {reason}; reconnecting…", display.name);
-                thread::sleep(RECONNECT_DELAY);
+                log!("{}: {reason}; reconnecting…", display.name);
+                shared.set_status(format!("{reason}; reconnecting…"));
+                let until = Instant::now() + RECONNECT_DELAY;
+                while Instant::now() < until {
+                    if shared.stopping() {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
             }
             StreamEnd::Stop(reason) => {
-                eprintln!("{}: {reason}", display.name);
+                log!("{}: {reason}", display.name);
+                shared.set_status(reason);
+                shared.stop.store(true, Ordering::SeqCst);
+                crate::tray::show_window();
                 return;
             }
+            StreamEnd::Unpaired => {
+                log!("{}: the Mac doesn't know this PC any more", display.name);
+                shared.set_status("not paired with the Mac");
+                shared.unpaired.store(true, Ordering::SeqCst);
+                shared.stop.store(true, Ordering::SeqCst);
+                crate::tray::show_window();
+                return;
+            }
+            StreamEnd::Stopped => return,
         }
     }
 }
 
 /// Connection-level state for one WebSocket session.
 struct Connection {
+    /// Set once the Mac accepted this PC's proof; everything after that is encrypted.
+    channel: Option<SecureChannel>,
     decoder: Option<Sender<EncodedFrame>>,
     /// Frames sent to the decoder but not yet decoded. Per connection, so a decoder left
     /// over from a dropped connection can't throw the count off.
@@ -228,13 +341,21 @@ struct Connection {
     last_rtt: Option<f64>,
 }
 
-fn stream_display(display: &DisplayInfo, host: &str, shared: &Arc<Shared>, render: &Sender<RenderEvent>) -> StreamEnd {
+fn stream_display(
+    display: &DisplayInfo,
+    host: &str,
+    credentials: &Credentials,
+    shared: &Arc<Shared>,
+    render: &Sender<RenderEvent>,
+) -> StreamEnd {
+    shared.set_status("connecting…");
     let mut socket = match connect(host, display.port) {
         Ok(socket) => socket,
         Err(e) => return StreamEnd::Retry(e),
     };
     let (outbox, outgoing) = mpsc::channel::<String>();
     let mut connection = Connection {
+        channel: None,
         decoder: None,
         decoder_backlog: Arc::new(AtomicUsize::new(0)),
         waiting_for_keyframe: true,
@@ -243,31 +364,36 @@ fn stream_display(display: &DisplayInfo, host: &str, shared: &Arc<Shared>, rende
     };
     *shared.clock_offset.lock().unwrap() = None;
 
-    let started = now_ms();
     let mut pings_sent = 0u32;
-    let mut next_ping = started;
-    let mut next_stats = started + 1000.0;
-    let mut seconds = 0u32;
+    let mut next_ping = 0.0;
+    let mut next_stats = f64::MAX;
 
     loop {
-        match socket.read() {
-            Ok(Message::Binary(data)) => {
-                if let Err(end) = on_frame(&data, shared, &mut connection, &outbox) {
-                    return end;
-                }
-            }
-            Ok(Message::Text(text)) => {
-                if let Err(end) = on_text(&text, shared, &mut connection, render, &outbox) {
-                    return end;
-                }
-            }
-            Ok(Message::Close(_)) => return StreamEnd::Retry("the Mac closed the stream".into()),
-            Ok(_) => {}
-            Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-            Err(e) => return StreamEnd::Retry(format!("connection lost ({e})")),
+        if shared.stopping() {
+            let _ = socket.close(None);
+            return StreamEnd::Stopped;
         }
+        let result = match socket.read() {
+            Ok(Message::Binary(data)) => on_secure_message(&data, shared, &mut connection, render, &outbox),
+            Ok(Message::Text(text)) => {
+                on_handshake(&text, credentials, shared, &mut connection, render, &outbox, &mut socket)
+            }
+            Ok(Message::Close(_)) => Err(StreamEnd::Retry("the Mac closed the stream".into())),
+            Ok(_) => Ok(()),
+            Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Ok(()),
+            Err(e) => Err(StreamEnd::Retry(format!("connection lost ({e})"))),
+        };
+        if let Err(end) = result {
+            return end;
+        }
+        let Some(channel) = connection.channel.as_mut() else { continue };
 
         let now = now_ms();
+        if next_stats == f64::MAX {
+            // Just authenticated: start clock sync and stats.
+            next_ping = now;
+            next_stats = now + 1000.0;
+        }
         // Clock sync: five quick pings, then one a second.
         if now >= next_ping {
             let _ = outbox.send(ping(now));
@@ -276,15 +402,13 @@ fn stream_display(display: &DisplayInfo, host: &str, shared: &Arc<Shared>, rende
         }
         if now >= next_stats {
             next_stats += 1000.0;
-            seconds += 1;
             let summary = take_summary(shared, connection.last_rtt);
             let _ = outbox.send(summary.message());
-            if seconds % PRINT_EVERY_SECONDS == 0 {
-                print_summary(&shared.name, &summary);
-            }
+            *shared.latest.lock().unwrap() = Some(summary);
         }
         for message in outgoing.try_iter() {
-            if let Err(e) = socket.send(Message::Text(message)) {
+            let sealed = channel.seal(KIND_TEXT, message.as_bytes());
+            if let Err(e) = socket.send(Message::Binary(sealed)) {
                 return StreamEnd::Retry(format!("connection lost ({e})"));
             }
         }
@@ -308,6 +432,77 @@ fn connect(host: &str, port: u16) -> Result<Socket, String> {
     Ok(socket)
 }
 
+/// An encrypted message from the Mac: a video frame or a text message.
+fn on_secure_message(
+    data: &[u8],
+    shared: &Arc<Shared>,
+    connection: &mut Connection,
+    render: &Sender<RenderEvent>,
+    outbox: &Sender<String>,
+) -> Result<(), StreamEnd> {
+    let Some(channel) = connection.channel.as_mut() else {
+        return Err(StreamEnd::Retry("the Mac sent video before the handshake".into()));
+    };
+    match channel.open(data) {
+        Ok((KIND_FRAME, payload)) => on_frame(&payload, shared, connection, outbox),
+        Ok((KIND_TEXT, payload)) => on_text(&String::from_utf8_lossy(&payload), shared, connection, render),
+        Ok(_) => Ok(()), // a kind added by a later version
+        Err(e) => Err(StreamEnd::Retry(format!("a message from the Mac failed its check ({e:?})"))),
+    }
+}
+
+/// Plain text before encryption starts: the Mac's hello with its challenge, or its refusal.
+fn on_handshake(
+    text: &str,
+    credentials: &Credentials,
+    shared: &Arc<Shared>,
+    connection: &mut Connection,
+    render: &Sender<RenderEvent>,
+    outbox: &Sender<String>,
+    socket: &mut Socket,
+) -> Result<(), StreamEnd> {
+    if text.starts_with("x:") {
+        return Err(StreamEnd::Unpaired);
+    }
+    let Some(json) = text.strip_prefix("h:") else { return Ok(()) };
+    if connection.channel.is_some() {
+        return Err(StreamEnd::Retry("the Mac sent a second hello".into()));
+    }
+    let hello: Hello =
+        serde_json::from_str(json).map_err(|e| StreamEnd::Retry(format!("unreadable hello from the Mac ({e})")))?;
+    if hello.protocol != PROTOCOL_VERSION {
+        return Err(StreamEnd::Stop(format!(
+            "the Mac's Paneport {} uses protocol {}, but this app uses {}. Update this app or the Mac's.",
+            hello.app, hello.protocol, PROTOCOL_VERSION
+        )));
+    }
+    let challenge = crypto::from_hex(&hello.challenge)
+        .filter(|c| c.len() == 16)
+        .ok_or_else(|| StreamEnd::Retry("the Mac's hello had no valid challenge".into()))?;
+    let nonce = crypto::random_bytes::<16>();
+    let proof = crypto::auth_proof(&credentials.secret, &challenge, &nonce);
+    let answer = format!(
+        "a:{{\"device\":\"{}\",\"nonce\":\"{}\",\"proof\":\"{}\"}}",
+        credentials.device,
+        crypto::to_hex(&nonce),
+        crypto::to_hex(&proof)
+    );
+    socket.send(Message::Text(answer)).map_err(|e| StreamEnd::Retry(format!("connection lost ({e})")))?;
+    connection.channel = Some(SecureChannel::viewer(&crypto::session_keys(&credentials.secret, &challenge, &nonce)));
+
+    connection.decoder = Some(decoder::spawn(
+        hello.width,
+        hello.height,
+        shared.clone(),
+        render.clone(),
+        outbox.clone(),
+        connection.decoder_backlog.clone(),
+    ));
+    connection.waiting_for_keyframe = true;
+    shared.set_status("showing");
+    Ok(())
+}
+
 fn on_frame(
     data: &[u8],
     shared: &Shared,
@@ -317,7 +512,7 @@ fn on_frame(
     let arrived_ms = now_ms();
     let Some(frame) = parse_frame(data) else { return Ok(()) };
     shared.stats.lock().unwrap().bytes += data.len() as u64;
-    let Some(decoder) = &connection.decoder else { return Ok(()) }; // no hello yet
+    let Some(decoder) = &connection.decoder else { return Ok(()) };
 
     if connection.waiting_for_keyframe && !frame.is_keyframe {
         return Ok(());
@@ -344,7 +539,6 @@ fn on_text(
     shared: &Arc<Shared>,
     connection: &mut Connection,
     render: &Sender<RenderEvent>,
-    outbox: &Sender<String>,
 ) -> Result<(), StreamEnd> {
     if text.starts_with("m:") {
         if let Some(position) = parse_pointer_position(text) {
@@ -364,26 +558,8 @@ fn on_text(
             Some(image) => {
                 let _ = render.send(RenderEvent::PointerImage(image));
             }
-            None => eprintln!("{}: couldn't read the pointer image", shared.name),
+            None => log!("{}: couldn't read the pointer image", shared.name),
         }
-    } else if let Some(json) = text.strip_prefix("h:") {
-        let hello: Hello =
-            serde_json::from_str(json).map_err(|e| StreamEnd::Retry(format!("unreadable hello from the Mac ({e})")))?;
-        if hello.protocol != PROTOCOL_VERSION {
-            return Err(StreamEnd::Stop(format!(
-                "the Mac's Paneport {} uses protocol {}, but this app uses {}. Restart this app to update it.",
-                hello.app, hello.protocol, PROTOCOL_VERSION
-            )));
-        }
-        connection.decoder = Some(decoder::spawn(
-            hello.width,
-            hello.height,
-            shared.clone(),
-            render.clone(),
-            outbox.clone(),
-            connection.decoder_backlog.clone(),
-        ));
-        connection.waiting_for_keyframe = true;
     }
     Ok(())
 }
@@ -429,19 +605,4 @@ fn take_summary(shared: &Shared, rtt: Option<f64>) -> StatsSummary {
         mbps: window.bytes as f64 * 8.0 / 1_000_000.0,
         drops: window.drops,
     }
-}
-
-fn print_summary(name: &str, s: &StatsSummary) {
-    let ms = |v: Option<f64>| v.map_or("–".to_string(), |v| format!("{v:.1}"));
-    println!(
-        "{name}: {} ms delay (encode {}, network {}, decode {}, present {}), pointer {} ms, {} fps, {:.1} Mbit/s",
-        ms(s.total),
-        ms(s.encode),
-        ms(s.network),
-        ms(s.decode),
-        ms(s.present),
-        ms(s.pointer),
-        s.fps,
-        s.mbps
-    );
 }

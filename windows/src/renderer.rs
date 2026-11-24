@@ -430,7 +430,7 @@ fn compile(source: &str, target: PCSTR) -> Result<Vec<u8>> {
     if let Err(e) = result {
         if let Some(errors) = errors {
             let message = unsafe { blob_bytes(&errors) };
-            eprintln!("Shader error: {}", String::from_utf8_lossy(message));
+            log!("Shader error: {}", String::from_utf8_lossy(message));
         }
         return Err(e);
     }

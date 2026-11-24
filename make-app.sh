@@ -52,6 +52,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSLocalNetworkUsageDescription</key><string>Paneport streams your virtual displays to the PCs on your network you pair with, and answers when they look for this Mac.</string>
 </dict>
 </plist>
 PLIST

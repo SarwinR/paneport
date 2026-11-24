@@ -1,5 +1,7 @@
 //! Talking to the Mac over HTTP, and the JSON messages it sends.
 
+use crate::config::{Config, Pairing};
+use crate::crypto;
 use crate::protocol::{parse_http_response, split_host};
 use serde::Deserialize;
 use std::fmt;
@@ -17,7 +19,7 @@ pub struct DisplayInfo {
 }
 
 /// /version.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct VersionInfo {
     #[serde(rename = "app")]
     pub app_version: String,
@@ -27,7 +29,7 @@ pub struct VersionInfo {
     pub windows_receiver: Option<Download>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Download {
     pub version: String,
     pub path: String,
@@ -40,6 +42,28 @@ pub struct Hello {
     pub app: String,
     pub width: u32,
     pub height: u32,
+    /// Hex; the viewer answers it to prove it's paired. Missing from Macs before protocol 2.
+    #[serde(default)]
+    pub challenge: String,
+}
+
+/// The Mac's answer to a successful /pair request.
+#[derive(Debug, Deserialize)]
+struct PairResponse {
+    device: String,
+    #[serde(rename = "sealNonce")]
+    seal_nonce: String,
+    sealed: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ErrorResponse {
+    error: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SignatureResponse {
+    signature: String,
 }
 
 /// "c:<json>": the pointer image (base64 PNG) and its size and hot spot in stream pixels.
@@ -100,8 +124,67 @@ impl MacClient {
         serde_json::from_slice(&body).map_err(|e| MacError::Unexpected(format!("unexpected display list: {e}")))
     }
 
-    /// A plain HTTP GET; the Mac's server closes the connection after each response.
+    /// Pairs with the Mac, proving this PC has the code shown on it. On success the Mac sends
+    /// back a device id and secret, which it will ask for on every connection from now on.
+    pub fn pair(&self, code: &str, name: &str) -> Result<Pairing, String> {
+        if crypto::normalize_code(code).len() != crypto::CODE_LENGTH {
+            return Err("The code has 16 letters and digits, like 7K3M-9QXR-T2VW-4HZN.".into());
+        }
+        let key = crypto::pair_key(code);
+        let nonce = crypto::random_bytes::<16>();
+        let proof = crypto::pair_proof(&key, &nonce);
+        let path = format!(
+            "/pair?name={}&nonce={}&proof={}",
+            percent_encode(name),
+            crypto::to_hex(&nonce),
+            crypto::to_hex(&proof)
+        );
+        let (status, body) = self.request(&path).map_err(|e| format!("Can't reach the Mac: {e}"))?;
+        if status != 200 {
+            let reason = serde_json::from_slice::<ErrorResponse>(&body).map(|e| e.error).unwrap_or_default();
+            return Err(match reason.as_str() {
+                "wrong-code" => "That code doesn't match the one on the Mac. Check it and try again.".into(),
+                "too-many-attempts" => "Too many wrong codes. Get a new code on the Mac.".into(),
+                "no-code" => {
+                    "The Mac isn't showing a code (or it expired). Press \"Pair a Device…\" on the Mac.".into()
+                }
+                _ => format!("The Mac refused to pair (HTTP {status})."),
+            });
+        }
+        let answer: PairResponse =
+            serde_json::from_slice(&body).map_err(|_| "The Mac's answer was unreadable.".to_string())?;
+        let secret = crypto::from_hex(&answer.seal_nonce)
+            .zip(crypto::from_hex(&answer.sealed))
+            .and_then(|(seal_nonce, sealed)| crypto::open_sealed_secret(&key, &seal_nonce, &sealed, &answer.device))
+            .ok_or("The Mac's answer didn't check out. Try again with a new code.")?;
+        Ok(Pairing {
+            host: Config::key(&format!("{}:{}", self.host, self.port)),
+            device: answer.device,
+            secret: crypto::to_hex(&secret),
+        })
+    }
+
+    /// The Mac's signature on what it serves at `path` (a ".sig" path), made for this PC with
+    /// its secret and a fresh `nonce`.
+    pub fn signature(&self, path: &str, pairing: &Pairing, nonce: &[u8]) -> Result<Vec<u8>, MacError> {
+        let path = format!("{path}?device={}&nonce={}", pairing.device, crypto::to_hex(nonce));
+        let body = self.get(&path)?;
+        serde_json::from_slice::<SignatureResponse>(&body)
+            .ok()
+            .and_then(|s| crypto::from_hex(&s.signature))
+            .ok_or_else(|| MacError::Unexpected("the Mac sent an unreadable signature".into()))
+    }
+
+    /// A plain HTTP GET that must succeed (status 200).
     pub fn get(&self, path: &str) -> Result<Vec<u8>, MacError> {
+        match self.request(path)? {
+            (200, body) => Ok(body),
+            (status, _) => Err(MacError::Unexpected(format!("the Mac answered {path} with HTTP {status}"))),
+        }
+    }
+
+    /// A plain HTTP GET; the Mac's server closes the connection after each response.
+    pub fn request(&self, path: &str) -> Result<(u16, Vec<u8>), MacError> {
         let unreachable = |e: std::io::Error| MacError::Unreachable(e.to_string());
         let address = (self.host.as_str(), self.port)
             .to_socket_addrs()
@@ -125,9 +208,18 @@ impl MacClient {
             }
         }
         match parse_http_response(&response) {
-            Some((200, body)) => Ok(body.to_vec()),
-            Some((status, _)) => Err(MacError::Unexpected(format!("the Mac answered {path} with HTTP {status}"))),
+            Some((status, body)) => Ok((status, body.to_vec())),
             None => Err(MacError::Unexpected(format!("the Mac sent an unreadable response for {path}"))),
         }
     }
+}
+
+/// Encodes everything but letters, digits and `-._~` for a query string.
+fn percent_encode(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }

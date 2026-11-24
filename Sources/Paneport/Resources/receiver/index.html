@@ -4,8 +4,10 @@
 
   The PC saves this page once, because browsers only allow video decoding on local
   pages. The markup below stays fixed. Each time the saved page opens it loads the
-  current script from the Mac (/receiver.js), so updates arrive without saving again.
-  The copy of the script embedded here is only a fallback for when the Mac can't be reached.
+  current script from the Mac (/receiver.js), so updates arrive without saving again, but
+  only after checking the Mac's signature on it with the secret this browser got when it
+  was paired. The copy of the script embedded here is used before pairing and whenever the
+  current one can't be fetched or checked.
 
   ReceiverServer.swift fills in three placeholders: HOST, DISPLAYS and SCRIPT, each
   written with two underscores on both sides. (Not spelled out here, or they'd be
@@ -51,14 +53,36 @@ __SCRIPT__
   }
   if (location.protocol !== 'file:') { embedded(); return; }
   let host = document.getElementById('host').value;
+  let credentials = null;
   try {
     const saved = localStorage.getItem('paneport-host') || localStorage.getItem('ndl-host');
     if (saved) host = saved;
+    credentials = JSON.parse(localStorage.getItem('paneport-device:' + host) || 'null');
   } catch (e) {}
-  fetch('http://' + host + '/receiver.js', { cache: 'no-store' })
-    .then(r => { if (!r.ok) throw new Error(r.status); return r.text(); })
-    .then(code => { (0, eval)(code); })
-    .catch(embedded);
+  // Only a paired browser runs the Mac's current script, and only once the Mac's signature
+  // (made with this browser's secret) checks out. Anything else uses the embedded copy.
+  if (!credentials || !(window.crypto && crypto.subtle)) { embedded(); return; }
+  const hex = h => new Uint8Array((h.match(/../g) || []).map(b => parseInt(b, 16)));
+  const nonce = crypto.getRandomValues(new Uint8Array(16));
+  const nonceHex = Array.from(nonce, b => b.toString(16).padStart(2, '0')).join('');
+  const get = (path, as) => fetch('http://' + host + path, { cache: 'no-store' })
+    .then(r => { if (!r.ok) throw new Error(r.status); return r[as](); });
+  Promise.all([
+    get('/receiver.js', 'arrayBuffer'),
+    get('/receiver.sig?device=' + encodeURIComponent(credentials.device) + '&nonce=' + nonceHex, 'json'),
+  ]).then(async ([code, sig]) => {
+    const enc = new TextEncoder();
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', code));
+    const purpose = enc.encode('paneport script');
+    const data = new Uint8Array(purpose.length + 16 + 32);
+    data.set(purpose); data.set(nonce, purpose.length); data.set(digest, purpose.length + 16);
+    const key = await crypto.subtle.importKey('raw', hex(credentials.secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
+    if (!await crypto.subtle.verify('HMAC', key, hex(sig.signature || ''), data)) throw new Error('bad signature');
+    (0, eval)(new TextDecoder().decode(code));
+  }).catch(e => {
+    console.warn('Paneport: using the saved script (' + e.message + ')');
+    embedded();
+  });
 })();
 </script>
 </body>

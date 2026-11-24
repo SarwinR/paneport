@@ -14,6 +14,12 @@ final class ReceiverServerTests: XCTestCase {
         XCTAssertTrue(ReceiverServer.isCompleteRequestHead(Data("GET /version HTTP/1.1\r\nHost: x\r\n\r\n".utf8)))
     }
 
+    func testParsesTheQueryString() {
+        let request = HTTPRequestHead(Data("GET /pair?name=Office+PC%202&nonce=ab&empty= HTTP/1.1\r\n\r\n".utf8))
+        XCTAssertEqual(request.path, "/pair")
+        XCTAssertEqual(request.query, ["name": "Office PC 2", "nonce": "ab", "empty": ""])
+    }
+
     func testDefaultsForAnUnreadableRequest() {
         let request = HTTPRequestHead(nil)
         XCTAssertEqual(request.path, "/")

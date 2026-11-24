@@ -54,8 +54,18 @@ cargo test
 cargo fmt
 ```
 
-The protocol tests also run on macOS and Linux:
-`rustc --edition 2021 --test windows/src/protocol.rs && ./protocol`.
+The protocol, security and discovery tests also run on macOS and Linux: `cargo test` in
+`windows/` builds only those parts there. Without fetching any crates,
+`rustc --edition 2021 --test windows/src/protocol.rs && ./protocol` (and the same for
+`discovery.rs`) also works.
+
+### Security changes
+
+`Tests/vectors/crypto.json` is the shared test data for pairing, connections and signatures;
+the Mac, page and Windows tests all reproduce it. If you change the scheme, change
+`Tests/vectors/reference.py` (Python, needs the `cryptography` package), regenerate with
+`python3 Tests/vectors/reference.py > Tests/vectors/crypto.json`, update all three sides and
+docs/PROTOCOL.md, and raise the protocol version.
 
 To include your build in the Mac app, copy `PaneportReceiver.exe` to `windows/dist/` before
 running `./make-app.sh`.

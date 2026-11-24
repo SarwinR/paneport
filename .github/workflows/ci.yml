@@ -49,6 +49,19 @@ jobs:
       - name: Unit tests
         run: node --test Tests/receiver/*.test.js
 
+  receiver-core:
+    name: Windows receiver core (Rust on Linux)
+    # The protocol, security and discovery code has no Windows APIs, so it's tested here too,
+    # where it builds in a fraction of the time.
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: windows
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unit tests
+        run: cargo test
+
   windows-receiver:
     name: Windows receiver (Rust)
     runs-on: windows-latest

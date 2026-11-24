@@ -1,12 +1,12 @@
 import AppKit
 import ScreenCaptureKit
 
-/// Owns the virtual displays, their streams, the pointer tracker and the receiver page,
-/// and publishes their state to the UI.
+/// Owns the virtual displays, their streams, the pointer tracker, the paired devices and the
+/// web server for the PC side, and publishes their state to the UI.
 @MainActor
 final class StreamEngine: ObservableObject {
     @Published var settings: AppSettings {
-        didSet { settingsDidChange() }
+        didSet { settingsDidChange(from: oldValue) }
     }
     @Published private(set) var isRunning = false
     @Published private(set) var isBusy = false
@@ -16,18 +16,30 @@ final class StreamEngine: ObservableObject {
     @Published private(set) var screens: [ScreenInfo] = []
     @Published var lastError: String?
     @Published private(set) var needsScreenRecordingPermission = false
+    @Published private(set) var pairedDevices: [PairedDevice] = []
+    /// The one-time code shown while a device is being paired.
+    @Published private(set) var pairingCode: DeviceRegistry.PairingCode?
 
+    let devices: DeviceRegistry
     private let store: SettingsStore
     private var runningSettings: AppSettings?
     private var streamers: [DisplayStreamer] = []
     private var receiverServer: ReceiverServer?
+    private var discovery: DiscoveryResponder?
     private var pointerTracker: PointerTracker?
     private var activity: NSObjectProtocol?
     private var screenObserver: NSObjectProtocol?
 
-    init(store: SettingsStore = SettingsStore()) {
+    init(store: SettingsStore = SettingsStore(),
+         devices: DeviceRegistry = DeviceRegistry(store: KeychainSecretStore())) {
         self.store = store
+        self.devices = devices
         self.settings = store.load()
+        devices.onChange = { [weak self] in
+            Task { @MainActor in self?.refreshDevices() }
+        }
+        refreshDevices()
+        startReceiverServer()
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
         ) { [weak self] _ in
@@ -94,15 +106,16 @@ final class StreamEngine: ObservableObject {
             return
         }
 
+        if receiverServer == nil { startReceiverServer() }
+        guard let receiverServer else { return }   // startReceiverServer reported why
+
         do {
             streamers = try makeStreamers(configs, settings: snapshot)
             await selectDisplayModes()
-            let server = ReceiverServer(port: snapshot.basePort, displays: streamers.map {
+            for streamer in streamers { try await streamer.start() }
+            receiverServer.setDisplays(streamers.map {
                 .init(name: $0.config.name, port: $0.port, width: $0.config.width, height: $0.config.height)
             })
-            try server.start()
-            receiverServer = server
-            for streamer in streamers { try await streamer.start() }
         } catch {
             lastError = "Could not start streaming: \(error.localizedDescription)"
             await teardown()
@@ -130,8 +143,7 @@ final class StreamEngine: ObservableObject {
     private func teardown() async {
         pointerTracker?.stop()
         pointerTracker = nil
-        receiverServer?.stop()
-        receiverServer = nil
+        receiverServer?.setDisplays([])
         for streamer in streamers { await streamer.stop() }
         streamers = []   // releases the virtual displays
         statuses = [:]
@@ -166,7 +178,7 @@ final class StreamEngine: ObservableObject {
             let id = config.id
             return DisplayStreamer(
                 config: config, port: settings.streamPort(forIndex: index), display: display,
-                showsCursorInVideo: settings.bakeCursor
+                showsCursorInVideo: settings.bakeCursor, devices: devices
             ) { @Sendable [weak self] status in
                 Task { @MainActor in self?.statuses[id] = status }
             }
@@ -196,9 +208,66 @@ final class StreamEngine: ObservableObject {
         pointerTracker = tracker
     }
 
-    private func settingsDidChange() {
+    private func settingsDidChange(from old: AppSettings) {
         store.save(settings)
         pointerTracker?.hideWhileTyping = settings.hidePointerWhileTyping
+        if settings.basePort != old.basePort && !isRunning {
+            startReceiverServer()
+        }
+    }
+
+    // MARK: - Web server and paired devices
+
+    /// (Re)starts the web server on the current port. It runs all the time, so devices can
+    /// pair and viewers can wait for streaming to start.
+    private func startReceiverServer() {
+        receiverServer?.stop()
+        receiverServer = nil
+        let server = ReceiverServer(port: settings.basePort, devices: devices)
+        do {
+            try server.start()
+            receiverServer = server
+            startDiscovery()
+        } catch {
+            lastError = "Couldn't start the web server on port \(settings.basePort): \(error.localizedDescription). "
+                + "Choose another port on the Connect tab."
+        }
+    }
+
+    /// Answers the Windows app's searches, pointing it at the web server's current port.
+    private func startDiscovery() {
+        if let discovery {
+            discovery.setWebPort(settings.basePort)
+            return
+        }
+        let responder = DiscoveryResponder(webPort: settings.basePort)
+        do {
+            try responder.start()
+            discovery = responder
+        } catch {
+            // Not fatal: the address can still be typed. Another copy may be answering.
+            Log.web.error("Discovery is off: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    /// Shows a one-time code to enter on the PC.
+    func startPairing() {
+        devices.startPairing()
+    }
+
+    func cancelPairing() {
+        devices.cancelPairing()
+    }
+
+    /// Unpairs a device and closes its connections straight away.
+    func removeDevice(_ id: String) {
+        devices.remove(id)
+        for streamer in streamers { streamer.disconnect(deviceID: id) }
+    }
+
+    private func refreshDevices() {
+        pairedDevices = devices.all.sorted { $0.pairedAt < $1.pairedAt }
+        pairingCode = devices.currentCode()
     }
 
     // MARK: - Arrangement

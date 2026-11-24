@@ -1,12 +1,15 @@
 import Foundation
 
-/// Messages between the Mac and a viewer page, over one WebSocket per display.
-/// docs/PROTOCOL.md describes the format; Resources/receiver/protocol.js is the other side.
+/// Messages between the Mac and a viewer, over one WebSocket per display. docs/PROTOCOL.md
+/// describes the format; protocol.js (browser) and protocol.rs (Windows app) are the other side.
+///
+/// A connection starts in plain text: the Mac's hello with a challenge, then the viewer's
+/// answer. After that every message is encrypted (`SecureChannel`).
 enum WireProtocol {
 
     /// Raised whenever a message changes incompatibly. Clients compare it with their own
     /// and tell the user to update instead of failing in confusing ways.
-    static let version = 1
+    static let version = 2
 
     // MARK: - Hello (text, Mac → viewer, first message on every connection)
 
@@ -17,11 +20,13 @@ enum WireProtocol {
         let name: String
         let width: Int
         let height: Int
+        /// 16 random bytes, hex; the viewer proves it's paired by answering it.
+        let challenge: String
 
         enum CodingKeys: String, CodingKey {
             case protocolVersion = "protocol"
             case appVersion = "app"
-            case name, width, height
+            case name, width, height, challenge
         }
     }
 
@@ -32,7 +37,29 @@ enum WireProtocol {
         return "h:" + String(decoding: json, as: UTF8.self)
     }
 
-    // MARK: - Video frames (binary, Mac → viewer)
+    // MARK: - Authentication (text, before encryption starts)
+
+    /// "a:<json>", the viewer's answer to the hello's challenge.
+    struct AuthRequest: Equatable {
+        let deviceID: String
+        let nonce: Data
+        let proof: Data
+    }
+
+    static func parse(authRequest text: String) -> AuthRequest? {
+        guard text.hasPrefix("a:"),
+              let json = try? JSONSerialization.jsonObject(with: Data(text.dropFirst(2).utf8)) as? [String: Any],
+              let device = json["device"] as? String,
+              let nonce = (json["nonce"] as? String).flatMap({ Data(hex: $0) }), nonce.count == 16,
+              let proof = (json["proof"] as? String).flatMap({ Data(hex: $0) }), proof.count == 32
+        else { return nil }
+        return AuthRequest(deviceID: device, nonce: nonce, proof: proof)
+    }
+
+    /// "x:<reason>": the connection is refused, sent just before closing it.
+    static let notPaired = "x:not-paired"
+
+    // MARK: - Video frames (binary, Mac → viewer, inside the encrypted channel)
 
     /// Flag (1 byte) + capture time (8) + send time (8). Times are big-endian
     /// microseconds on the Mac host clock. The H.264 data (Annex B) follows.
@@ -60,7 +87,7 @@ enum WireProtocol {
         (0..<8).map { UInt8(truncatingIfNeeded: value >> (56 - 8 * $0)) }
     }
 
-    // MARK: - Text messages, Mac → viewer
+    // MARK: - Text messages, Mac → viewer (inside the encrypted channel)
 
     /// Reply to a ping: echoes the viewer's timestamp and adds the Mac's clock.
     static func pong(echo payload: String, macMicros: UInt64) -> String {
@@ -77,7 +104,7 @@ enum WireProtocol {
         "c:" + json
     }
 
-    // MARK: - Text messages, viewer → Mac
+    // MARK: - Text messages, viewer → Mac (inside the encrypted channel)
 
     enum ViewerMessage: Equatable {
         /// "p:<viewer time>": clock sync request.

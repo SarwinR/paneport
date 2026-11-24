@@ -1,15 +1,19 @@
 import Foundation
 import Network
 
-/// A tiny HTTP server for the PC side:
+/// A tiny HTTP server for the PC side. It runs whenever the app does, so devices can pair
+/// before streaming starts.
 ///
-///     /                  the viewer page, which the PC saves once (browsers only decode video on local pages)
-///     /receiver.js       the current script, which saved pages load each time they open
-///     /displays.json     the displays being streamed and their ports
-///     /version           app and protocol versions, and whether a Windows receiver can be downloaded
-///     /download/windows  the Windows receiver app, when this build includes it
+///     /                      the viewer page, which the PC saves once (browsers only decode video on local pages)
+///     /receiver.js           the current script, which saved pages load each time they open
+///     /receiver.sig          its signature for a paired device (?device=&nonce=)
+///     /displays.json         the displays being streamed and their ports (empty when stopped)
+///     /version               app and protocol versions, and whether a Windows receiver can be downloaded
+///     /download/windows      the Windows receiver app, when this build includes it
+///     /download/windows.sig  its signature for a paired device (?device=&nonce=)
+///     /pair                  pairs a device with the code shown on the Mac (?name=&nonce=&proof=)
 final class ReceiverServer {
-    struct DisplayEntry: Encodable {
+    struct DisplayEntry: Encodable, Equatable {
         let name: String
         let port: Int
         let width: Int
@@ -43,14 +47,21 @@ final class ReceiverServer {
         }
     }
 
-    private let port: Int
-    private let displaysJSON: Data
+    let port: Int
+    private let devices: DeviceRegistry
     private let queue = DispatchQueue(label: "\(AppInfo.bundleIdentifier).receiver-server")
     private var listener: NWListener?
+    private var displaysJSON = Data("[]".utf8)   // confined to `queue`
 
-    init(port: Int, displays: [DisplayEntry]) {
+    init(port: Int, devices: DeviceRegistry) {
         self.port = port
-        self.displaysJSON = (try? JSONEncoder().encode(displays)) ?? Data("[]".utf8)
+        self.devices = devices
+    }
+
+    /// The displays to list at /displays.json; empty while not streaming.
+    func setDisplays(_ displays: [DisplayEntry]) {
+        let json = (try? JSONEncoder().encode(displays)) ?? Data("[]".utf8)
+        queue.async { self.displaysJSON = json }
     }
 
     func start() throws {
@@ -123,9 +134,18 @@ final class ReceiverServer {
             return Self.httpResponse(
                 body: download.data, contentType: "application/octet-stream",
                 extraHeaders: ["Content-Disposition: attachment; filename=\"\(WindowsReceiverDownload.fileName)\""])
+        case "/download/windows.sig":
+            let exe = ReceiverAssets.windowsReceiver?.data ?? Data()
+            return Self.signatureResponse(query: request.query, purpose: "paneport update", content: exe,
+                                          devices: devices)
         case "/receiver.js":
             return Self.httpResponse(body: Data(ReceiverAssets.script.utf8),
                                      contentType: "text/javascript; charset=utf-8")
+        case "/receiver.sig":
+            return Self.signatureResponse(query: request.query, purpose: "paneport script",
+                                          content: Data(ReceiverAssets.script.utf8), devices: devices)
+        case "/pair":
+            return Self.pairingResponse(query: request.query, devices: devices)
         default:
             let page = Self.renderPage(
                 template: ReceiverAssets.pageTemplate,
@@ -135,6 +155,47 @@ final class ReceiverServer {
             return Self.httpResponse(body: Data(page.utf8), contentType: "text/html; charset=utf-8")
         }
     }
+
+    // MARK: - Pairing and signatures
+
+    /// Pairs a device whose request proves it knows the code shown on the Mac. The answer
+    /// carries the new device's id and its secret, sealed with the code-derived key.
+    static func pairingResponse(query: [String: String], devices: DeviceRegistry) -> Data {
+        guard let nonce = query["nonce"].flatMap({ Data(hex: $0) }), nonce.count == 16,
+              let proof = query["proof"].flatMap({ Data(hex: $0) }), proof.count == 32
+        else { return jsonResponse(status: "400 Bad Request", ["error": "bad-request"]) }
+
+        switch devices.pair(name: query["name"] ?? "", nonce: nonce, proof: proof) {
+        case .success(let pairing):
+            Log.web.info("Paired \(pairing.device.name, privacy: .public)")
+            return jsonResponse(["device": pairing.device.id,
+                                 "sealNonce": pairing.sealNonce.hexString,
+                                 "sealed": pairing.sealedSecret.hexString])
+        case .failure(.wrongCode):
+            return jsonResponse(status: "403 Forbidden", ["error": "wrong-code"])
+        case .failure(.tooManyAttempts):
+            return jsonResponse(status: "429 Too Many Requests", ["error": "too-many-attempts"])
+        case .failure(.expired), .failure(.noCode):
+            return jsonResponse(status: "410 Gone", ["error": "no-code"])
+        }
+    }
+
+    /// Signs `content` for a paired device, so it can check the content came from this Mac.
+    static func signatureResponse(query: [String: String], purpose: String, content: Data,
+                                  devices: DeviceRegistry) -> Data {
+        guard let device = query["device"], let secret = devices.secret(forDevice: device),
+              let nonce = query["nonce"].flatMap({ Data(hex: $0) }), nonce.count == 16
+        else { return jsonResponse(status: "403 Forbidden", ["error": "not-paired"]) }
+        let signature = PaneportCrypto.signature(secret: secret, purpose: purpose, nonce: nonce, content: content)
+        return jsonResponse(["signature": signature.hexString])
+    }
+
+    private static func jsonResponse(status: String = "200 OK", _ object: [String: String]) -> Data {
+        let body = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data("{}".utf8)
+        return httpResponse(status: status, body: body, contentType: "application/json")
+    }
+
+    // MARK: - The page
 
     /// Fills the page template's placeholders: __HOST__, __DISPLAYS__ and __SCRIPT__.
     static func renderPage(template: String, host: String, displaysJSON: Data, script: String) -> String {
@@ -174,18 +235,34 @@ final class ReceiverServer {
 struct HTTPRequestHead: Equatable {
     var path = "/"
     var host: String?
+    /// The query string's parameters, decoded.
+    var query: [String: String] = [:]
 
     init(_ data: Data?) {
         guard let data, let text = String(data: data, encoding: .utf8) else { return }
         let lines = text.split(whereSeparator: \.isNewline)
         if let requestLine = lines.first {
             let parts = requestLine.split(separator: " ")
-            if parts.count > 1, let target = parts[1].split(separator: "?", omittingEmptySubsequences: false).first {
-                path = String(target)
+            if parts.count > 1 {
+                let target = parts[1].split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
+                path = String(target[0])
+                if target.count > 1 { query = Self.parseQuery(target[1]) }
             }
         }
         for line in lines.dropFirst() where line.lowercased().hasPrefix("host:") {
             host = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
         }
+    }
+
+    static func parseQuery(_ query: Substring) -> [String: String] {
+        var result: [String: String] = [:]
+        for pair in query.split(separator: "&") {
+            let parts = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            let decode = { (part: Substring) -> String in
+                String(part).replacingOccurrences(of: "+", with: " ").removingPercentEncoding ?? String(part)
+            }
+            result[decode(parts[0])] = parts.count > 1 ? decode(parts[1]) : ""
+        }
+        return result
     }
 }
