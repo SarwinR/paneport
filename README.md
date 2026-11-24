@@ -103,6 +103,7 @@ Mac app.
 | Arrangement | Arrangement | Where each virtual display sits; they snap edge to edge. |
 | Mouse pointer | Connect | Drawn on the PC (fastest, the default) or inside the video. |
 | Hide pointer while typing | Connect | Hides the pointer while you type, like macOS. |
+| Control | Connect | Use the PC's keyboard and mouse on the Mac screens; handy when the PC's keyboard is the closest one. Off by default; needs the Accessibility permission. Optionally the PC's Ctrl key acts as ⌘. |
 | Port | Connect | The address's port; each display streams on the next ports up. |
 
 Settings save automatically. Changes that need the displays restarted show an

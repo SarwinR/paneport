@@ -54,10 +54,10 @@ cargo test
 cargo fmt
 ```
 
-The protocol, security and discovery tests also run on macOS and Linux: `cargo test` in
+The protocol, security, discovery and input tests also run on macOS and Linux: `cargo test` in
 `windows/` builds only those parts there. Without fetching any crates,
 `rustc --edition 2021 --test windows/src/protocol.rs && ./protocol` (and the same for
-`discovery.rs`) also works.
+`discovery.rs` and `input.rs`) also works.
 
 ### Security changes
 

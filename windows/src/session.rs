@@ -15,7 +15,7 @@ use crate::protocol::{
     StatsSummary, PROTOCOL_VERSION,
 };
 use crate::renderer::Renderer;
-use crate::screen::Screen;
+use crate::screen::{InputLink, Screen};
 use base64::Engine as _;
 use std::io::ErrorKind;
 use std::net::{TcpStream, ToSocketAddrs};
@@ -111,6 +111,10 @@ pub struct Shared {
     pub unpaired: AtomicBool,
     /// Set to end the stream; its threads and window close soon after.
     pub stop: AtomicBool,
+    /// The Mac lets this PC's keyboard and mouse control it (its "o:" message).
+    pub control: AtomicBool,
+    /// The stream's size in pixels, from the hello.
+    pub stream_size: Mutex<(u32, u32)>,
 }
 
 impl Shared {
@@ -167,26 +171,38 @@ pub fn start(
         latest: Mutex::new(None),
         unpaired: AtomicBool::new(false),
         stop: AtomicBool::new(false),
+        control: AtomicBool::new(false),
+        stream_size: Mutex::new((display.width, display.height)),
     });
     let (render_tx, render_rx) = mpsc::channel();
+    // Keyboard and mouse input, from the screen's window to the network thread.
+    let (input_tx, input_rx) = mpsc::channel();
 
+    let link = InputLink { outbox: input_tx, shared: shared.clone() };
     let render_shared = shared.clone();
     let title = format!("Paneport – {}", display.name);
     let _ = thread::Builder::new()
         .name(format!("render: {}", display.name))
-        .spawn(move || render_loop(&monitor, &title, vsync, render_rx, render_shared));
+        .spawn(move || render_loop(&monitor, &title, link, vsync, render_rx, render_shared));
 
     let network_shared = shared.clone();
     let _ = thread::Builder::new()
         .name(format!("network: {}", display.name))
-        .spawn(move || network_loop(display, mac_host, credentials, network_shared, render_tx));
+        .spawn(move || network_loop(display, mac_host, credentials, network_shared, render_tx, input_rx));
     Session { shared }
 }
 
 // MARK: - Rendering
 
-fn render_loop(monitor: &Monitor, title: &str, vsync: bool, events: Receiver<RenderEvent>, shared: Arc<Shared>) {
-    let screen = match Screen::open(monitor, title) {
+fn render_loop(
+    monitor: &Monitor,
+    title: &str,
+    link: InputLink,
+    vsync: bool,
+    events: Receiver<RenderEvent>,
+    shared: Arc<Shared>,
+) {
+    let screen = match Screen::open(monitor, title, link) {
         Ok(screen) => screen,
         Err(e) => {
             log!("{}: couldn't open a window on {}: {e}", shared.name, monitor.device);
@@ -294,9 +310,10 @@ fn network_loop(
     credentials: Credentials,
     shared: Arc<Shared>,
     render: Sender<RenderEvent>,
+    input: Receiver<String>,
 ) {
     loop {
-        match stream_display(&display, &mac_host, &credentials, &shared, &render) {
+        match stream_display(&display, &mac_host, &credentials, &shared, &render, &input) {
             StreamEnd::Retry(reason) => {
                 log!("{}: {reason}; reconnecting…", display.name);
                 shared.set_status(format!("{reason}; reconnecting…"));
@@ -347,8 +364,10 @@ fn stream_display(
     credentials: &Credentials,
     shared: &Arc<Shared>,
     render: &Sender<RenderEvent>,
+    input: &Receiver<String>,
 ) -> StreamEnd {
     shared.set_status("connecting…");
+    shared.control.store(false, Ordering::SeqCst); // until the Mac says otherwise
     let mut socket = match connect(host, display.port) {
         Ok(socket) => socket,
         Err(e) => return StreamEnd::Retry(e),
@@ -386,7 +405,10 @@ fn stream_display(
         if let Err(end) = result {
             return end;
         }
-        let Some(channel) = connection.channel.as_mut() else { continue };
+        let Some(channel) = connection.channel.as_mut() else {
+            input.try_iter().for_each(drop); // nowhere to send it yet
+            continue;
+        };
 
         let now = now_ms();
         if next_stats == f64::MAX {
@@ -406,7 +428,7 @@ fn stream_display(
             let _ = outbox.send(summary.message());
             *shared.latest.lock().unwrap() = Some(summary);
         }
-        for message in outgoing.try_iter() {
+        for message in outgoing.try_iter().chain(input.try_iter()) {
             let sealed = channel.seal(KIND_TEXT, message.as_bytes());
             if let Err(e) = socket.send(Message::Binary(sealed)) {
                 return StreamEnd::Retry(format!("connection lost ({e})"));
@@ -499,6 +521,7 @@ fn on_handshake(
         connection.decoder_backlog.clone(),
     ));
     connection.waiting_for_keyframe = true;
+    *shared.stream_size.lock().unwrap() = (hello.width, hello.height);
     shared.set_status("showing");
     Ok(())
 }
@@ -552,6 +575,18 @@ fn on_text(
                 connection.clock_samples.remove(0);
             }
             *shared.clock_offset.lock().unwrap() = best_offset(&connection.clock_samples);
+        }
+    } else if let Some(json) = text.strip_prefix("o:") {
+        let control = serde_json::from_str::<serde_json::Value>(json)
+            .ok()
+            .and_then(|options| options["control"].as_bool())
+            .unwrap_or(false);
+        if shared.control.swap(control, Ordering::SeqCst) != control {
+            log!(
+                "{}: the Mac {} this PC's keyboard and mouse",
+                shared.name,
+                if control { "accepts" } else { "no longer accepts" }
+            );
         }
     } else if text.starts_with("c:") {
         match decode_pointer_image(text) {

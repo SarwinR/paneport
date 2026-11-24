@@ -13,6 +13,8 @@ final class SettingsTests: XCTestCase {
         XCTAssertTrue(settings.startOnLaunch)
         XCTAssertFalse(settings.bakeCursor)
         XCTAssertTrue(settings.hidePointerWhileTyping)
+        XCTAssertFalse(settings.allowControl, "control is off until the user turns it on")
+        XCTAssertTrue(settings.ctrlActsAsCommand)
         XCTAssertEqual(settings.displays.count, 1)
         XCTAssertEqual(settings.displays[0].name, "Left")
         XCTAssertEqual(settings.displays[0].serial, 7)
@@ -58,6 +60,8 @@ final class SettingsTests: XCTestCase {
         var changed = running
         changed.startOnLaunch.toggle()
         changed.hidePointerWhileTyping.toggle()
+        changed.allowControl.toggle()
+        changed.ctrlActsAsCommand.toggle()
         XCTAssertFalse(changed.requiresRestart(comparedTo: running))
         changed.bakeCursor.toggle()
         XCTAssertTrue(changed.requiresRestart(comparedTo: running))

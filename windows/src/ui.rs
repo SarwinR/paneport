@@ -573,7 +573,7 @@ impl ReceiverApp {
                 if ui.button("Stop").clicked() {
                     self.stop();
                 }
-                ui.small("or press Esc on a Paneport screen");
+                ui.small("or press Esc on a Paneport screen (Ctrl+Alt+Esc while using the Mac)");
             });
         } else {
             let can_start = !self.chosen().is_empty();
@@ -601,6 +601,9 @@ impl ReceiverApp {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(&shared.name).strong());
                 ui.colored_label(color, status);
+                if shared.control.load(Ordering::SeqCst) {
+                    ui.small("· your keyboard and mouse work here · Ctrl+Alt+Esc leaves");
+                }
             });
             if let Some(s) = latest {
                 let ms = |v: Option<f64>| v.map_or("–".to_string(), |v| format!("{v:.1}"));

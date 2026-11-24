@@ -17,6 +17,8 @@ final class ViewerServer {
         fileprivate var waitingForKeyframe = true
         fileprivate var channel: SecureChannel?
 
+        /// Identifies the viewer to the input injector.
+        let id = UUID().uuidString
         /// The challenge sent in this viewer's hello.
         var challenge = Data()
         /// The paired device this viewer proved to be; nil until then.
@@ -47,6 +49,7 @@ final class ViewerServer {
     static let maxFramesInFlight = 4
 
     var onViewerJoined: ((Viewer) -> Void)?
+    var onViewerLeft: ((Viewer) -> Void)?
     var onViewerCountChanged: ((Int) -> Void)?
     var onMessage: ((Message, Viewer) -> Void)?
 
@@ -163,6 +166,7 @@ final class ViewerServer {
         viewer.connection.stateUpdateHandler = nil   // breaks the handler → viewer → connection cycle
         guard let index = viewers.firstIndex(where: { $0 === viewer }) else { return }
         viewers.remove(at: index)
+        onViewerLeft?(viewer)
         onViewerCountChanged?(viewerCount)
     }
 

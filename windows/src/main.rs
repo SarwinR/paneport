@@ -17,6 +17,7 @@ mod log;
 
 mod crypto;
 mod discovery;
+mod input;
 mod protocol;
 
 #[cfg(windows)]

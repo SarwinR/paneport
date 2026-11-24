@@ -370,6 +370,14 @@ function PaneportEngine(emit) {
     if (text.startsWith('m:')) onPointerMove(text);
     else if (text.startsWith('c:')) onPointerShape(text);
     else if (text.startsWith('q:')) onPong(text);
+    else if (text.startsWith('o:')) onOptions(text);
+  }
+
+  /** What the Mac allows, such as using this PC's keyboard and mouse on it. */
+  function onOptions(text) {
+    let options = {};
+    try { options = JSON.parse(text.slice(2)); } catch (e) {}
+    emit({ type: 'options', control: options.control === true });
   }
 
   function connect() {
@@ -391,6 +399,7 @@ function PaneportEngine(emit) {
     socket.onclose = () => {
       clearInterval(pingTimer);
       channel = null;
+      emit({ type: 'options', control: false });
       if (socket !== ws) return;
       if (refused) return;
       status('disconnected, retrying…');
@@ -433,6 +442,8 @@ function PaneportEngine(emit) {
       connect();
     } else if (message.type === 'stop') {
       stop();
+    } else if (message.type === 'input') {
+      sendText(message.text);
     }
   };
 }
@@ -508,6 +519,11 @@ function startSession() {
   }
 }
 
+function sendInput(text) {
+  if (engineMode === 'worker' && worker) worker.postMessage({ type: 'input', text });
+  else if (inlineEngine) inlineEngine({ type: 'input', text });
+}
+
 function stopSession() {
   if (engineMode === 'worker' && worker) worker.postMessage({ type: 'stop' });
   else if (inlineEngine) inlineEngine({ type: 'stop' });
@@ -551,7 +567,7 @@ function renderStats(m) {
     pointerDiagnostics(m.pointerInfo) +
     'round trip   ' + ms(s.rtt) + '\n' +
     String(s.fps).padStart(3) + ' fps · ' + s.mbps.toFixed(1) + ' Mbit/s · ' + s.drops + ' dropped\n' +
-    '+ monitor lag (not measured) · S hides';
+    '+ monitor lag (not measured) · ' + (controlling ? 'keyboard and mouse go to the Mac · hold Esc to leave' : 'S hides');
 }
 
 /** One line saying whether pointer updates arrive and what the page does with them. */
@@ -575,12 +591,108 @@ function onEngineMessage(m) {
     }
   } else if (m.type === 'stats' && current) {
     renderStats(m);
+  } else if (m.type === 'options') {
+    setControl(m.control);
   } else if (m.type === 'unpaired') {
     forgetCredentials(currentHost());
     pairingMessage = 'The Mac no longer knows this browser (it was removed or the Mac was reset). Pair it again.';
     if (current) leave(); else renderPicker();
   }
 }
+
+// ---------- control: this PC's keyboard and mouse on the Mac ----------
+
+// When the Mac allows it, input over the screen goes to the Mac (docs/PROTOCOL.md, "Control").
+// Keys are named by position (KeyboardEvent.code); the Mac's keyboard layout decides what they
+// type. In fullscreen, Edge and Chrome let the page have keys like Esc and Ctrl+W (Keyboard
+// Lock); press and hold Esc to leave.
+let controlling = false;
+const heldButtons = new Set();
+
+function setControl(on) {
+  if (on === controlling) return;
+  controlling = on;
+  if (on && navigator.keyboard && navigator.keyboard.lock && document.fullscreenElement) {
+    navigator.keyboard.lock().catch(() => {});
+  } else if (!on && navigator.keyboard && navigator.keyboard.unlock) {
+    navigator.keyboard.unlock();
+  }
+  if (!on) heldButtons.clear();
+}
+
+/** A point in the window, in stream pixels (the picture is letterboxed, object-fit: contain). */
+function toStream(clientX, clientY, clamp) {
+  if (!current) return null;
+  const w = current.width, h = current.height;
+  const vw = window.innerWidth, vh = window.innerHeight;
+  const scale = Math.min(vw / w, vh / h);
+  let x = (clientX - (vw - w * scale) / 2) / scale;
+  let y = (clientY - (vh - h * scale) / 2) / scale;
+  if (clamp) {
+    x = Math.min(Math.max(x, 0), w - 1);
+    y = Math.min(Math.max(y, 0), h - 1);
+  } else if (x < 0 || y < 0 || x > w - 1 || y > h - 1) {
+    return null;
+  }
+  return { x, y };
+}
+
+const usingMac = () => controlling && current !== null;
+const MAC_BUTTONS = { 0: 0, 1: 2, 2: 1 };   // browser: left, middle, right → Mac: left, right, middle
+
+function sendMove(e) {
+  const p = toStream(e.clientX, e.clientY, heldButtons.size > 0);
+  if (p) sendInput('i:m,' + p.x.toFixed(1) + ',' + p.y.toFixed(1));
+  return p;
+}
+
+document.addEventListener('pointermove', e => {
+  if (!usingMac()) return;
+  const events = e.getCoalescedEvents ? e.getCoalescedEvents() : [];
+  sendMove(events.length ? events[events.length - 1] : e);
+});
+
+document.addEventListener('pointerdown', e => {
+  if (!usingMac() || !(e.button in MAC_BUTTONS)) return;
+  e.preventDefault();
+  if (!sendMove(e)) return;   // a click in the black bars
+  heldButtons.add(e.button);
+  if (e.target.setPointerCapture) { try { e.target.setPointerCapture(e.pointerId); } catch (err) {} }
+  sendInput('i:b,' + MAC_BUTTONS[e.button] + ',1');
+});
+
+document.addEventListener('pointerup', e => {
+  if (!usingMac() || !heldButtons.has(e.button)) return;
+  e.preventDefault();
+  sendMove(e);
+  heldButtons.delete(e.button);
+  sendInput('i:b,' + MAC_BUTTONS[e.button] + ',0');
+});
+
+document.addEventListener('contextmenu', e => { if (usingMac()) e.preventDefault(); });
+
+document.addEventListener('wheel', e => {
+  if (!usingMac()) return;
+  e.preventDefault();
+  const unit = e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? window.innerHeight : 1;   // lines, pages
+  sendInput('i:w,' + (e.deltaX * unit).toFixed(1) + ',' + (e.deltaY * unit).toFixed(1));
+}, { passive: false });
+
+function onKey(e, down) {
+  if (!usingMac() || !e.code) return false;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  sendInput('i:k,' + (!down ? 0 : e.repeat ? 2 : 1) + ',' + e.code);
+  return true;
+}
+
+window.addEventListener('keydown', e => { onKey(e, true); }, true);
+window.addEventListener('keyup', e => { onKey(e, false); }, true);
+window.addEventListener('blur', () => {
+  if (!usingMac()) return;
+  heldButtons.clear();
+  sendInput('i:r');
+});
 
 // ---------- display picker ----------
 
@@ -744,6 +856,8 @@ function begin(display) {
 }
 
 function leave() {
+  if (controlling) sendInput('i:r');
+  setControl(false);
   current = null;
   stopSession();
   statusEl.textContent = '';

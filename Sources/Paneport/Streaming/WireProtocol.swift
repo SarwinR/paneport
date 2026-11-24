@@ -113,7 +113,15 @@ enum WireProtocol {
         case stats(LatencyStats)
         /// "k": the viewer lost sync and needs a keyframe.
         case keyframeRequest
+        /// "i:…": keyboard or mouse input, when control is allowed.
+        case input(InputEvent)
         case unknown
+    }
+
+    /// "o:<json>": what the Mac currently allows viewers to do. Sent after the handshake and
+    /// whenever it changes.
+    static func options(control: Bool) -> String {
+        "o:{\"control\":\(control)}"
     }
 
     static func parse(viewerMessage text: String) -> ViewerMessage {
@@ -127,6 +135,9 @@ enum WireProtocol {
         }
         if text == "k" {
             return .keyframeRequest
+        }
+        if let input = InputEvent.parse(text) {
+            return .input(input)
         }
         return .unknown
     }

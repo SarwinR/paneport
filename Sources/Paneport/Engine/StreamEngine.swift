@@ -19,8 +19,11 @@ final class StreamEngine: ObservableObject {
     @Published private(set) var pairedDevices: [PairedDevice] = []
     /// The one-time code shown while a device is being paired.
     @Published private(set) var pairingCode: DeviceRegistry.PairingCode?
+    /// Whether macOS lets Paneport post keyboard and mouse events (Accessibility).
+    @Published private(set) var hasInputPermission = InputInjector.hasPermission
 
     let devices: DeviceRegistry
+    private let input = InputInjector()
     private let store: SettingsStore
     private var runningSettings: AppSettings?
     private var streamers: [DisplayStreamer] = []
@@ -39,6 +42,7 @@ final class StreamEngine: ObservableObject {
             Task { @MainActor in self?.refreshDevices() }
         }
         refreshDevices()
+        applyControlSettings()
         startReceiverServer()
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
@@ -178,7 +182,8 @@ final class StreamEngine: ObservableObject {
             let id = config.id
             return DisplayStreamer(
                 config: config, port: settings.streamPort(forIndex: index), display: display,
-                showsCursorInVideo: settings.bakeCursor, devices: devices
+                showsCursorInVideo: settings.bakeCursor, devices: devices, input: input,
+                controlAllowed: settings.allowControl
             ) { @Sendable [weak self] status in
                 Task { @MainActor in self?.statuses[id] = status }
             }
@@ -211,8 +216,38 @@ final class StreamEngine: ObservableObject {
     private func settingsDidChange(from old: AppSettings) {
         store.save(settings)
         pointerTracker?.hideWhileTyping = settings.hidePointerWhileTyping
+        if settings.allowControl != old.allowControl || settings.ctrlActsAsCommand != old.ctrlActsAsCommand {
+            if settings.allowControl && !old.allowControl && !InputInjector.hasPermission {
+                InputInjector.requestPermission()
+            }
+            applyControlSettings()
+        }
         if settings.basePort != old.basePort && !isRunning {
             startReceiverServer()
+        }
+    }
+
+    // MARK: - Control from the PC
+
+    private func applyControlSettings() {
+        input.isEnabled = settings.allowControl
+        input.ctrlActsAsCommand = settings.ctrlActsAsCommand
+        for streamer in streamers { streamer.setControlAllowed(settings.allowControl) }
+        refreshInputPermission()
+    }
+
+    private func refreshInputPermission() {
+        let granted = InputInjector.hasPermission
+        if granted != hasInputPermission { hasInputPermission = granted }
+    }
+
+    /// macOS doesn't announce permission changes, so while control is on but not yet allowed,
+    /// check every couple of seconds (the Connect tab runs this while it's shown).
+    func watchInputPermission() async {
+        refreshInputPermission()
+        while settings.allowControl && !hasInputPermission && !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            refreshInputPermission()
         }
     }
 

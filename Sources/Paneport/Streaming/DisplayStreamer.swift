@@ -23,6 +23,7 @@ final class DisplayStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     private let showsCursorInVideo: Bool
     private let onStatus: @Sendable (DisplayStatus) -> Void
     private let devices: DeviceRegistry
+    private let input: InputInjector
     private let queue: DispatchQueue
     private let server: ViewerServer
 
@@ -47,13 +48,19 @@ final class DisplayStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     private var pointerPositionMessage: String?
     private var pointerVisibleHere = false
 
+    /// Whether viewers may use their keyboard and mouse here.
+    private var controlAllowed = false
+
     init(config: DisplayConfig, port: Int, display: CGVirtualDisplay, showsCursorInVideo: Bool,
-         devices: DeviceRegistry, onStatus: @escaping @Sendable (DisplayStatus) -> Void) {
+         devices: DeviceRegistry, input: InputInjector, controlAllowed: Bool,
+         onStatus: @escaping @Sendable (DisplayStatus) -> Void) {
         self.config = config
         self.port = port
         self.display = display
         self.showsCursorInVideo = showsCursorInVideo
         self.devices = devices
+        self.input = input
+        self.controlAllowed = controlAllowed
         self.onStatus = onStatus
         let queue = DispatchQueue(label: "\(AppInfo.bundleIdentifier).stream.\(port)", qos: .userInteractive)
         self.queue = queue
@@ -61,6 +68,7 @@ final class DisplayStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         super.init()
         server.onViewerJoined = { [weak self] viewer in self?.viewerJoined(viewer) }
         server.onViewerCountChanged = { [weak self] _ in self?.reportStatus() }
+        server.onViewerLeft = { [weak self] viewer in self?.input.release(viewer: viewer.id) }
         server.onMessage = { [weak self] message, viewer in self?.handle(message, from: viewer) }
     }
 
@@ -99,6 +107,15 @@ final class DisplayStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
             encoder?.invalidate()
             encoder = nil
             lastPixelBuffer = nil
+        }
+    }
+
+    /// Lets viewers use (or stop using) their keyboard and mouse, and tells them.
+    func setControlAllowed(_ allowed: Bool) {
+        queue.async {
+            guard allowed != self.controlAllowed else { return }
+            self.controlAllowed = allowed
+            self.server.broadcast(text: WireProtocol.options(control: allowed))
         }
     }
 
@@ -266,6 +283,7 @@ final class DisplayStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         server.authenticate(viewer, deviceID: request.deviceID, channel: SecureChannel.mac(keys: keys))
         devices.markSeen(request.deviceID)
 
+        server.send(text: WireProtocol.options(control: controlAllowed), to: viewer)
         if let pointerShapeMessage { server.send(text: pointerShapeMessage, to: viewer) }
         if let pointerPositionMessage { server.send(text: pointerPositionMessage, to: viewer) }
         requestKeyframe()
@@ -280,6 +298,10 @@ final class DisplayStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
             reportStatus()
         case .keyframeRequest:
             requestKeyframe()
+        case .input(let event):
+            guard controlAllowed else { return }
+            input.handle(event, displayBounds: CGDisplayBounds(displayID), streamWidth: config.width,
+                         viewer: viewer.id)
         case .unknown:
             break
         }

@@ -74,6 +74,7 @@ Viewers derive the decoder's codec string (`avc1.PPCCLL`) from the first keyfram
 |---|---|
 | `h:<json>` | Plain text, sent first: `{"protocol": 2, "app": "0.5.0", "name": "Left", "width": 1920, "height": 1080, "challenge": "<32 hex>"}`. Viewers check `protocol`, answer the challenge and set up their decoder from the size. |
 | `x:not-paired` | Plain text: the viewer's answer was wrong (unknown device or bad proof). The Mac closes the connection. |
+| `o:<json>` | What the Mac allows: `{"control": true}` when viewers may use their keyboard and mouse (see [Control](#control)). Sent after the handshake and whenever it changes; viewers send no input until `control` is true. |
 | `q:<echo>:<mac µs>` | Reply to a ping: the viewer's own timestamp, then the Mac's clock. |
 | `m:<x>,<y>,<visible>,<mac µs>` | Pointer position in stream pixels (one decimal place), `1` or `0` for visible, and when it was read. |
 | `c:<json>` | Pointer image: `{"png": "<base64>", "w", "h", "hx", "hy"}`; size and hot spot in stream pixels. |
@@ -89,7 +90,26 @@ that connect later receive the current image and position straight away.
 | `a:<json>` | Plain text, the answer to the hello: `{"device": "<id>", "nonce": "<32 hex>", "proof": "<64 hex>"}`. |
 | `p:<viewer ms>` | Clock-sync ping. |
 | `k` | Request a keyframe, after a decoder error or after dropping frames to catch up. |
+| `i:…` | Keyboard and mouse input; see [Control](#control). |
 | `s:<json>` | The last second's latency figures, in milliseconds. Field names match `LatencyStats`: `total`, `encode`, `network`, `decode`, `browser`, `pointer`, `rtt`, `fps`, `mbps`, `drops`; any may be `null`. |
+
+### Control
+
+When the Mac allows it (Connect tab, off by default), viewers send the PC's keyboard and mouse
+while the pointer is over a Paneport screen. The Mac posts them as real events (this needs
+the Accessibility permission) and releases anything a viewer held when it disconnects.
+
+| Message | Meaning |
+|---|---|
+| `i:m,<x>,<y>` | The pointer moved to this point, in the display's stream pixels. |
+| `i:b,<button>,<down>` | Button 0 (left), 1 (right) or 2 (middle) pressed (`1`) or released (`0`), at the last position. |
+| `i:w,<dx>,<dy>` | Scroll by this many pixels; positive `dy` scrolls down, as in a browser's wheel event. A wheel notch is 100. |
+| `i:k,<state>,<code>` | Key released (`0`), pressed (`1`) or repeating while held (`2`). `code` names the physical key, as `KeyboardEvent.code` does (`KeyA`, `ShiftLeft`, `ArrowUp`); the Mac's keyboard layout decides what it types. |
+| `i:r` | Release every key and button (the viewer lost focus). |
+
+The Mac counts quick clicks in one place as double and triple clicks. Optionally it treats
+the PC's Ctrl keys as ⌘ and its Windows keys as Control. While controlling, Esc goes to the
+Mac: the Windows app leaves with Ctrl+Alt+Esc, the page by holding Esc.
 
 ### Clock sync
 

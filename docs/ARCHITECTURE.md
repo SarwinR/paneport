@@ -45,6 +45,7 @@ flowchart TB
 | `Sources/Paneport/Display` | Creating virtual displays, listing screens, arrangement and snapping. |
 | `Sources/Paneport/Streaming` | Capture, encoding, Annex B conversion, the wire protocol, the WebSocket server. |
 | `Sources/Paneport/Pointer` | Sending the pointer separately: tracking, shape capture, pure maths. |
+| `Sources/Paneport/Input` | Control from the PC: input messages, the key map, posting events. |
 | `Sources/Paneport/Security` | Pairing codes, paired devices (in the keychain), encryption and signatures. |
 | `Sources/Paneport/Web` | HTTP server, served files, network addresses, answering the Windows app's searches. |
 | `Sources/Paneport/Support` | Logging, the host clock, user-facing errors. |

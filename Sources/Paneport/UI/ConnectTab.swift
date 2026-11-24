@@ -10,6 +10,7 @@ struct ConnectTab: View {
             addressSection
             devicesSection
             pointerSection
+            controlSection
             optionsSection
         }
         .formStyle(.grouped)
@@ -98,6 +99,29 @@ struct ConnectTab: View {
                     .font(.caption)
                     .foregroundStyle(.orange)
             }
+        }
+    }
+
+    private var controlSection: some View {
+        Section("Control") {
+            Toggle("Let paired PCs use their keyboard and mouse on these screens",
+                   isOn: $engine.settings.allowControl)
+            caption("Handy when the PC's keyboard is the closest one. Move the PC's mouse onto a Paneport "
+                    + "screen and type: the Mac receives it, as from a keyboard plugged into it.")
+            Toggle("The PC's Ctrl key acts as ⌘ Command", isOn: $engine.settings.ctrlActsAsCommand)
+                .disabled(!engine.settings.allowControl)
+            caption("So Ctrl+C copies and Ctrl+V pastes. The Windows key then acts as Control.")
+            if engine.settings.allowControl && !engine.hasInputPermission {
+                HStack {
+                    Text("macOS needs to allow Paneport in Privacy & Security > Accessibility.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Button("Open Settings") { InputInjector.openPermissionSettings() }
+                }
+            }
+        }
+        .task(id: engine.settings.allowControl) {
+            await engine.watchInputPermission()
         }
     }
 
