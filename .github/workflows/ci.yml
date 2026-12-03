@@ -93,9 +93,14 @@ jobs:
           path: windows/dist
       - name: Package the app
         run: ./make-app.sh
-      - name: Zip it
-        run: ditto -c -k --keepParent build/Paneport.app build/Paneport-mac.zip
+      - name: Make the disk image
+        run: |
+          # A disk image with the app and a link to Applications, to drag it into.
+          mkdir -p build/dmg
+          ditto build/Paneport.app build/dmg/Paneport.app
+          ln -s /Applications build/dmg/Applications
+          hdiutil create -volname Paneport -srcfolder build/dmg -ov -format UDZO build/Paneport.dmg
       - uses: actions/upload-artifact@v4
         with:
           name: Paneport-mac
-          path: build/Paneport-mac.zip
+          path: build/Paneport.dmg

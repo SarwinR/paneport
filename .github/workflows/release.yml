@@ -33,10 +33,15 @@ jobs:
           path: windows/dist
       - name: Build the app
         run: VERSION="${GITHUB_REF_NAME#v}" ./make-app.sh
-      - name: Zip it
-        run: ditto -c -k --keepParent build/Paneport.app "build/Paneport-${GITHUB_REF_NAME}-mac.zip"
+      - name: Make the disk image
+        run: |
+          # A disk image with the app and a link to Applications, to drag it into.
+          mkdir -p build/dmg
+          ditto build/Paneport.app build/dmg/Paneport.app
+          ln -s /Applications build/dmg/Applications
+          hdiutil create -volname Paneport -srcfolder build/dmg -ov -format UDZO "build/Paneport-${GITHUB_REF_NAME}-mac.dmg"
       - uses: softprops/action-gh-release@v2
         with:
           files: |
-            build/Paneport-*-mac.zip
+            build/Paneport-*-mac.dmg
             windows/dist/PaneportReceiver.exe

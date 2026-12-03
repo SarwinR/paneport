@@ -44,9 +44,9 @@ The pointer travels separately from the video, so it moves without waiting for f
 
 ## Install on the Mac
 
-**From a release:** download `Paneport-…-mac.zip` from the
-[Releases page](https://github.com/SarwinR/paneport/releases), unzip it and move
-Paneport to Applications. Releases aren't signed by Apple yet, so the first time,
+**From a release:** download `Paneport-…-mac.dmg` from the
+[Releases page](https://github.com/SarwinR/paneport/releases), open it and drag
+Paneport into Applications. Releases aren't signed by Apple yet, so the first time,
 right-click the app and choose **Open**.
 
 **From source:** install the Xcode Command Line Tools (`xcode-select --install`), then:
