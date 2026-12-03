@@ -65,6 +65,9 @@ pub fn search_at(target: SocketAddr, wait: Duration) -> std::io::Result<Vec<Foun
                 }
             }
             Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+            // Windows reports a "paneport?" that reached a closed port (an ICMP "port
+            // unreachable") as a reset on the next read; that's just one place nobody answered.
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
             Err(e) => return Err(e),
         }
     }
