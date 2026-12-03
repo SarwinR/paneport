@@ -44,9 +44,9 @@ The pointer travels separately from the video, so it moves without waiting for f
 
 ## Install on the Mac
 
-**From a release:** download `Paneport-…-mac.zip` from the
-[Releases page](https://github.com/SarwinR/paneport/releases), unzip it and move
-Paneport to Applications. Releases aren't signed by Apple yet, so the first time,
+**From a release:** download `Paneport-…-mac.dmg` from the
+[Releases page](https://github.com/SarwinR/paneport/releases), open it and drag
+Paneport into Applications. Releases aren't signed by Apple yet, so the first time,
 right-click the app and choose **Open**.
 
 **From source:** install the Xcode Command Line Tools (`xcode-select --install`), then:
@@ -73,10 +73,11 @@ Allow it, then quit Paneport from its menu bar icon and open it again.
 ### On the PC: Windows app (recommended)
 
 Open the address shown on Paneport's **Connect** tab in Edge or Chrome on the PC and click
-**Get the Paneport app for Windows**. Run it, enter the same address, and choose which
-monitor shows which display. It remembers your choices, reopens the screens by itself and
-updates itself from the Mac. Press **Esc** on a Paneport screen to quit.
-More in [windows/README.md](windows/README.md).
+**Get the Paneport app for Windows**. Run it: it finds the Mac on your network by itself.
+Pair it (on the Mac: **Connect** > **Pair a Device…**, then type the code into the app),
+choose which monitor shows which display, and press **Start**. It remembers your choices,
+can start the screens as soon as it opens, lives in the tray and updates itself from the
+Mac. Press **Esc** on a Paneport screen to stop. More in [windows/README.md](windows/README.md).
 
 ### On the PC: browser
 
@@ -84,7 +85,9 @@ More in [windows/README.md](windows/README.md).
 2. Save the page once (**Ctrl+S**, "Webpage, HTML Only") and open the saved file from then
    on. Browsers only allow video decoding on local pages; the saved page still loads the
    latest version from the Mac each time.
-3. Put a browser window on each monitor and click the display it should show.
+3. Pair the page: on the Mac, **Connect** > **Pair a Device…**, then type the code into
+   the page. Each browser pairs once.
+4. Put a browser window on each monitor and click the display it should show.
 
 Press **S** on a streamed screen to show the delay overlay. The same figures appear in the
 Mac app.
@@ -100,6 +103,7 @@ Mac app.
 | Arrangement | Arrangement | Where each virtual display sits; they snap edge to edge. |
 | Mouse pointer | Connect | Drawn on the PC (fastest, the default) or inside the video. |
 | Hide pointer while typing | Connect | Hides the pointer while you type, like macOS. |
+| Control | Connect | Use the PC's keyboard and mouse on the Mac screens; handy when the PC's keyboard is the closest one. Off by default; needs the Accessibility permission. Optionally the PC's Ctrl key acts as ⌘. |
 | Port | Connect | The address's port; each display streams on the next ports up. |
 
 Settings save automatically. Changes that need the displays restarted show an
@@ -120,14 +124,16 @@ Settings save automatically. Changes that need the displays restarted show an
 | "macOS is blocking screen capture" | In System Settings > Privacy & Security > Screen & System Audio Recording, remove old Paneport entries, add Paneport from Applications, then quit and reopen it. If that fails, run `tccutil reset ScreenCapture local.paneport` and try again. |
 | Black screen in the browser | Reload the page, or open the Mac's address and save the page again. The status text in the bottom-left corner says what's wrong. |
 | High delay with several browser screens | The overlay's first line should say "worker". If it says "main thread", please report your browser and version. |
-| The Windows app can't connect | Check the address on the Connect tab, that Paneport is streaming, and that the Mac's firewall allows incoming connections for Paneport. |
+| The Windows app can't connect or find the Mac | Check the address on the Connect tab, that Paneport is running, that both are on the same network, and that the Mac's firewall allows incoming connections for Paneport. |
+| "The Mac no longer knows this PC" | The device was removed on the Mac (or the Mac's keychain was reset). Pair it again. |
 
 ## Limitations
 
 - **Undocumented macOS feature:** virtual displays use Apple's private `CGVirtualDisplay`
   API, so an update could break them, and the app can't be on the Mac App Store.
-- **No encryption or password:** anyone on your network who knows the address can watch the
-  streams. Use Paneport only on networks you trust.
+- **Security:** only paired devices can watch, and the streams are encrypted, but the page
+  you first save from the Mac comes over plain HTTP. Details in
+  [docs/PROTOCOL.md](docs/PROTOCOL.md#security).
 - **Colour detail:** the video uses 4:2:0 colour, so small coloured text is slightly softer
   than on a cabled monitor.
 - **Pointer drawn on the PC:** some apps' custom pointers appear as the standard arrow, and

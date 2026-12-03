@@ -26,14 +26,28 @@ final class WireProtocolTests: XCTestCase {
     }
 
     func testHelloUsesTheDocumentedKeys() throws {
-        let hello = WireProtocol.Hello(protocolVersion: 1, appVersion: "0.4.0", name: "Left", width: 1920, height: 1080)
+        let hello = WireProtocol.Hello(protocolVersion: 2, appVersion: "0.4.0", name: "Left", width: 1920, height: 1080,
+                                       challenge: "00112233445566778899aabbccddeeff")
         let message = WireProtocol.hello(hello)
         XCTAssertTrue(message.hasPrefix("h:"))
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(message.dropFirst(2).utf8)) as? [String: Any])
-        XCTAssertEqual(json["protocol"] as? Int, 1)
+        XCTAssertEqual(json["protocol"] as? Int, 2)
+        XCTAssertEqual(json["challenge"] as? String, "00112233445566778899aabbccddeeff")
         XCTAssertEqual(json["app"] as? String, "0.4.0")
         XCTAssertEqual(json["name"] as? String, "Left")
         XCTAssertEqual(json["width"] as? Int, 1920)
+    }
+
+    func testParsesAuthRequests() {
+        let nonce = String(repeating: "ab", count: 16)
+        let proof = String(repeating: "cd", count: 32)
+        let request = WireProtocol.parse(authRequest: #"a:{"device":"d1","nonce":"\#(nonce)","proof":"\#(proof)"}"#)
+        XCTAssertEqual(request?.deviceID, "d1")
+        XCTAssertEqual(request?.nonce, Data(hex: nonce))
+        XCTAssertEqual(request?.proof, Data(hex: proof))
+        XCTAssertNil(WireProtocol.parse(authRequest: #"a:{"device":"d1","nonce":"ab","proof":"\#(proof)"}"#),
+                     "a short nonce is refused")
+        XCTAssertNil(WireProtocol.parse(authRequest: "p:1"))
     }
 
     func testParsesViewerMessages() {

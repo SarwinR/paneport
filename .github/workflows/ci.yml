@@ -31,8 +31,6 @@ jobs:
         run: swift build -c release
       - name: Unit tests
         run: swift test
-      - name: Package the app
-        run: ./make-app.sh
 
   receiver-page:
     name: Viewer page (Node)
@@ -48,6 +46,19 @@ jobs:
           node --check Sources/Paneport/Resources/receiver/receiver.js
       - name: Unit tests
         run: node --test Tests/receiver/*.test.js
+
+  receiver-core:
+    name: Windows receiver core (Rust on Linux)
+    # The protocol, security and discovery code has no Windows APIs, so it's tested here too,
+    # where it builds in a fraction of the time.
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: windows
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unit tests
+        run: cargo test
 
   windows-receiver:
     name: Windows receiver (Rust)
@@ -67,3 +78,29 @@ jobs:
         with:
           name: PaneportReceiver
           path: windows/target/release/PaneportReceiver.exe
+
+  mac-package:
+    name: Mac app (download)
+    # Packages the app with this run's Windows receiver inside, like a release, so every run
+    # has both apps to download and try.
+    needs: windows-receiver
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: PaneportReceiver
+          path: windows/dist
+      - name: Package the app
+        run: ./make-app.sh
+      - name: Make the disk image
+        run: |
+          # A disk image with the app and a link to Applications, to drag it into.
+          mkdir -p build/dmg
+          ditto build/Paneport.app build/dmg/Paneport.app
+          ln -s /Applications build/dmg/Applications
+          hdiutil create -volname Paneport -srcfolder build/dmg -ov -format UDZO build/Paneport.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Paneport-mac
+          path: build/Paneport.dmg

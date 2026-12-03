@@ -7,7 +7,8 @@ import ScreenCaptureKit
 ///
 /// Frames arrive only when the screen changes. When it stops changing, the last image
 /// is re-encoded a few times so it sharpens to full quality, then the stream goes quiet.
-/// All mutable state is confined to `queue`.
+/// Only viewers that prove they're paired (see `handleHandshake`) receive anything but
+/// the hello. All mutable state is confined to `queue`.
 final class DisplayStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     let config: DisplayConfig
     let port: Int
@@ -21,6 +22,8 @@ final class DisplayStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     private let display: CGVirtualDisplay   // the display exists only while this is alive
     private let showsCursorInVideo: Bool
     private let onStatus: @Sendable (DisplayStatus) -> Void
+    private let devices: DeviceRegistry
+    private let input: InputInjector
     private let queue: DispatchQueue
     private let server: ViewerServer
 
@@ -45,12 +48,19 @@ final class DisplayStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     private var pointerPositionMessage: String?
     private var pointerVisibleHere = false
 
+    /// Whether viewers may use their keyboard and mouse here.
+    private var controlAllowed = false
+
     init(config: DisplayConfig, port: Int, display: CGVirtualDisplay, showsCursorInVideo: Bool,
+         devices: DeviceRegistry, input: InputInjector, controlAllowed: Bool,
          onStatus: @escaping @Sendable (DisplayStatus) -> Void) {
         self.config = config
         self.port = port
         self.display = display
         self.showsCursorInVideo = showsCursorInVideo
+        self.devices = devices
+        self.input = input
+        self.controlAllowed = controlAllowed
         self.onStatus = onStatus
         let queue = DispatchQueue(label: "\(AppInfo.bundleIdentifier).stream.\(port)", qos: .userInteractive)
         self.queue = queue
@@ -58,7 +68,8 @@ final class DisplayStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         super.init()
         server.onViewerJoined = { [weak self] viewer in self?.viewerJoined(viewer) }
         server.onViewerCountChanged = { [weak self] _ in self?.reportStatus() }
-        server.onMessage = { [weak self] text, viewer in self?.handle(text, from: viewer) }
+        server.onViewerLeft = { [weak self] viewer in self?.input.release(viewer: viewer.id) }
+        server.onMessage = { [weak self] message, viewer in self?.handle(message, from: viewer) }
     }
 
     // MARK: - Start and stop
@@ -97,6 +108,20 @@ final class DisplayStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
             encoder = nil
             lastPixelBuffer = nil
         }
+    }
+
+    /// Lets viewers use (or stop using) their keyboard and mouse, and tells them.
+    func setControlAllowed(_ allowed: Bool) {
+        queue.async {
+            guard allowed != self.controlAllowed else { return }
+            self.controlAllowed = allowed
+            self.server.broadcast(text: WireProtocol.options(control: allowed))
+        }
+    }
+
+    /// Closes the connections of a device that was just unpaired.
+    func disconnect(deviceID: String) {
+        queue.async { self.server.disconnect(deviceID: deviceID) }
     }
 
     // MARK: - Pointer (when the PC draws it)
@@ -222,10 +247,43 @@ final class DisplayStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
 
     // MARK: - Viewers
 
+    /// Greets a new viewer with a challenge; nothing else is sent until it answers.
     private func viewerJoined(_ viewer: ViewerServer.Viewer) {
+        viewer.challenge = PaneportCrypto.randomBytes(16)
         let hello = WireProtocol.Hello(protocolVersion: WireProtocol.version, appVersion: AppInfo.version,
-                                       name: config.name, width: config.width, height: config.height)
-        server.send(text: WireProtocol.hello(hello), to: viewer)
+                                       name: config.name, width: config.width, height: config.height,
+                                       challenge: viewer.challenge.hexString)
+        server.sendHandshake(WireProtocol.hello(hello), to: viewer)
+    }
+
+    private func handle(_ message: ViewerServer.Message, from viewer: ViewerServer.Viewer) {
+        switch message {
+        case .handshake(let text):
+            handleHandshake(text, from: viewer)
+        case .secure(.text, let payload):
+            handle(String(decoding: payload, as: UTF8.self), from: viewer)
+        case .secure(.frame, _):
+            break   // viewers don't send video
+        }
+    }
+
+    /// Checks the viewer's answer to its challenge. A paired device gets its encrypted
+    /// channel, the current pointer and a keyframe; anything else is refused and closed.
+    private func handleHandshake(_ text: String, from viewer: ViewerServer.Viewer) {
+        guard !viewer.isAuthenticated,
+              let request = WireProtocol.parse(authRequest: text),
+              let secret = devices.secret(forDevice: request.deviceID),
+              PaneportCrypto.isValidAuthProof(request.proof, secret: secret,
+                                              challenge: viewer.challenge, nonce: request.nonce)
+        else {
+            server.refuse(viewer, with: WireProtocol.notPaired)
+            return
+        }
+        let keys = PaneportCrypto.sessionKeys(secret: secret, challenge: viewer.challenge, nonce: request.nonce)
+        server.authenticate(viewer, deviceID: request.deviceID, channel: SecureChannel.mac(keys: keys))
+        devices.markSeen(request.deviceID)
+
+        server.send(text: WireProtocol.options(control: controlAllowed), to: viewer)
         if let pointerShapeMessage { server.send(text: pointerShapeMessage, to: viewer) }
         if let pointerPositionMessage { server.send(text: pointerPositionMessage, to: viewer) }
         requestKeyframe()
@@ -240,6 +298,10 @@ final class DisplayStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
             reportStatus()
         case .keyframeRequest:
             requestKeyframe()
+        case .input(let event):
+            guard controlAllowed else { return }
+            input.handle(event, displayBounds: CGDisplayBounds(displayID), streamWidth: config.width,
+                         viewer: viewer.id)
         case .unknown:
             break
         }

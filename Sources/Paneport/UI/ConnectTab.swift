@@ -1,19 +1,17 @@
 import AppKit
 import SwiftUI
 
-/// How to open the viewer on the PC, pointer behaviour, and app options.
+/// How to connect a PC, paired devices, pointer behaviour, and app options.
 struct ConnectTab: View {
     @EnvironmentObject private var engine: StreamEngine
 
     var body: some View {
         Form {
             addressSection
+            devicesSection
             pointerSection
+            controlSection
             optionsSection
-            Section("Security") {
-                caption("Streams are not encrypted or password-protected. Anyone on your network who knows "
-                        + "the address can watch these displays, so only use this on a network you trust.")
-            }
         }
         .formStyle(.grouped)
     }
@@ -36,15 +34,48 @@ struct ConnectTab: View {
                 }
             }
             VStack(alignment: .leading, spacing: 6) {
-                Text("1. Start streaming, then open the address above in Edge or Chrome on the PC.")
-                Text("2. Save the page once (Ctrl+S, “Webpage, HTML Only”) and open the saved file from then on. "
-                     + "It loads the latest version from the Mac each time.")
-                Text("3. Put a browser window on each PC monitor and click the display it should show.")
+                Text("1. On the PC, open the address above in Edge or Chrome, or enter it in the Paneport app.")
+                Text("2. Pair it once: click Pair a Device below and type the code on the PC.")
+                Text("3. In a browser, save the page (Ctrl+S, “Webpage, HTML Only”) and open the saved file from "
+                     + "then on. Put a window on each PC monitor and click the display it should show.")
                 Text("Use wired connections on both computers for the lowest delay.").foregroundStyle(.secondary)
             }
             .font(.callout)
             .fixedSize(horizontal: false, vertical: true)
         }
+    }
+
+    private var devicesSection: some View {
+        Section("Paired devices") {
+            if engine.pairedDevices.isEmpty {
+                caption("No devices yet. Only paired devices can connect, and everything they receive is "
+                        + "encrypted. Pair each PC or browser once.")
+            }
+            ForEach(engine.pairedDevices) { device in
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(device.name)
+                        Text(Self.describe(device)).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Remove") { engine.removeDevice(device.id) }
+                        .help("Unpair this device and disconnect it now")
+                }
+            }
+            if let code = engine.pairingCode {
+                PairingCodeView(code: code, onCancel: { engine.cancelPairing() }, onRenew: { engine.startPairing() })
+            } else {
+                Button("Pair a Device…") { engine.startPairing() }
+            }
+        }
+    }
+
+    private static func describe(_ device: PairedDevice) -> String {
+        var text = "Paired \(device.pairedAt.formatted(date: .abbreviated, time: .omitted))"
+        if let lastSeen = device.lastSeen {
+            text += " · last connected \(lastSeen.formatted(.relative(presentation: .named)))"
+        }
+        return text
     }
 
     private var pointerSection: some View {
@@ -71,6 +102,29 @@ struct ConnectTab: View {
         }
     }
 
+    private var controlSection: some View {
+        Section("Control") {
+            Toggle("Let paired PCs use their keyboard and mouse on these screens",
+                   isOn: $engine.settings.allowControl)
+            caption("Handy when the PC's keyboard is the closest one. Move the PC's mouse onto a Paneport "
+                    + "screen and type: the Mac receives it, as from a keyboard plugged into it.")
+            Toggle("The PC's Ctrl key acts as ⌘ Command", isOn: $engine.settings.ctrlActsAsCommand)
+                .disabled(!engine.settings.allowControl)
+            caption("So Ctrl+C copies and Ctrl+V pastes. The Windows key then acts as Control.")
+            if engine.settings.allowControl && !engine.hasInputPermission {
+                HStack {
+                    Text("macOS needs to allow Paneport in Privacy & Security > Accessibility.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Button("Open Settings") { InputInjector.openPermissionSettings() }
+                }
+            }
+        }
+        .task(id: engine.settings.allowControl) {
+            await engine.watchInputPermission()
+        }
+    }
+
     private var optionsSection: some View {
         Section("Options") {
             TextField("Web page port", value: $engine.settings.basePort, format: .number.grouping(.never))
@@ -87,5 +141,37 @@ struct ConnectTab: View {
             .font(.caption)
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// The one-time pairing code, with the time left to enter it.
+struct PairingCodeView: View {
+    let code: DeviceRegistry.PairingCode
+    let onCancel: () -> Void
+    let onRenew: () -> Void
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            let remaining = Int(code.expires.timeIntervalSince(context.date).rounded(.up))
+            if remaining > 0 {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(code.code)
+                        .font(.system(size: 26, weight: .semibold, design: .monospaced))
+                        .textSelection(.enabled)
+                    Text("Enter this code on the PC within \(remaining / 60):\(String(format: "%02d", remaining % 60)). "
+                         + "It works once.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button("Cancel") { onCancel() }
+                }
+                .padding(.vertical, 4)
+            } else {
+                HStack {
+                    Text("The code expired.").foregroundStyle(.secondary)
+                    Spacer()
+                    Button("New Code") { onRenew() }
+                }
+            }
+        }
     }
 }

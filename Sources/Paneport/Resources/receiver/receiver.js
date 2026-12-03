@@ -5,7 +5,11 @@
 //   background worker when the browser allows, so several windows of one browser
 //   don't queue behind each other on a single main thread. It talks to the page
 //   only through emit() and the handle() function it returns.
-// - The page: display picker, fullscreen, stats overlay, and hosting the engine.
+// - The page: pairing, display picker, fullscreen, stats overlay, and hosting the engine.
+//
+// Connections are encrypted (docs/PROTOCOL.md, "Security"): the browser pairs with the Mac
+// once using the code the Mac shows, keeps the device id and secret in localStorage, and
+// proves it knows that secret at the start of every connection.
 
 (function () {
 'use strict';
@@ -38,6 +42,29 @@ function saveHost(value) {
   try { for (const key of HOST_KEYS) localStorage.setItem(key, value); } catch (e) {}
 }
 
+// Pairing: { device, secret } per Mac address. index.html reads the same key to check the
+// script's signature, so keep the two in step.
+const DEVICE_KEY_PREFIX = 'paneport-device:';
+
+function currentHost() { return hostEl.value.trim(); }
+
+function loadCredentials(host) {
+  try {
+    const value = JSON.parse(localStorage.getItem(DEVICE_KEY_PREFIX + host) || 'null');
+    return value && value.device && value.secret ? value : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function saveCredentials(host, credentials) {
+  try { localStorage.setItem(DEVICE_KEY_PREFIX + host, JSON.stringify(credentials)); } catch (e) {}
+}
+
+function forgetCredentials(host) {
+  try { localStorage.removeItem(DEVICE_KEY_PREFIX + host); } catch (e) {}
+}
+
 const savedHost = loadSavedHost();
 if (savedHost && location.protocol === 'file:') hostEl.value = savedHost;
 
@@ -56,8 +83,13 @@ function PaneportEngine(emit) {
   const PING_INTERVAL_MS = 1000;
   const RECONNECT_DELAY_MS = 1000;
 
-  let session = null;           // { host, port, name } while showing a display
+  let session = null;           // { host, port, name, device, secret } while showing a display
   let ws = null, retryTimer = null, pingTimer = null, statsTimer = null;
+  // The connection's encryption. Messages are decrypted and encrypted asynchronously, so
+  // both directions go through promise chains that keep them in order.
+  let channel = null, channelReady = null, receiveChain = null, sendChain = null;
+  let refused = false;          // the Mac turned this connection down; don't retry
+  const encoder = new TextEncoder(), decoder8 = new TextDecoder();
   let decoder = null, configured = false, waitingForKeyframe = true, codec = 'not configured';
   let canvas = null, ctx = null;
   let clockSamples = [], clockOffset = null, lastRtt = null;
@@ -76,6 +108,17 @@ function PaneportEngine(emit) {
 
   function status(text) { emit({ type: 'status', text }); }
 
+  /** Encrypts and sends a text message, in order, once the connection is authenticated. */
+  function sendText(text) {
+    if (!channel || !ws || ws.readyState !== WebSocket.OPEN) return;
+    const socket = ws;
+    const sealed = channel.seal(PaneportProtocol.KIND_TEXT, encoder.encode(text));
+    sendChain = sendChain
+      .then(() => sealed)
+      .then(bytes => { if (socket.readyState === WebSocket.OPEN) socket.send(bytes); })
+      .catch(() => {});
+  }
+
   // ---------- stats ----------
 
   function newStatsWindow() {
@@ -93,14 +136,14 @@ function PaneportEngine(emit) {
   }
 
   function reportStats() {
-    if (!session || !ws || ws.readyState !== WebSocket.OPEN) { stats = newStatsWindow(); return; }
+    if (!session || !channel || !ws || ws.readyState !== WebSocket.OPEN) { stats = newStatsWindow(); return; }
     const avg = PaneportProtocol.average;
     const summary = {
       total: avg(stats.total), encode: avg(stats.encode), network: avg(stats.network),
       decode: avg(stats.decode), browser: avg(stats.browser), pointer: avg(stats.pointer),
       rtt: lastRtt, fps: stats.shown, mbps: stats.bytes * 8 / 1e6, drops: stats.drops,
     };
-    try { ws.send('s:' + JSON.stringify(summary)); } catch (e) {}
+    sendText('s:' + JSON.stringify(summary));
     emit({
       type: 'stats', stats: summary, worst: PaneportProtocol.maximum(stats.total),
       width: canvas ? canvas.width : 0, height: canvas ? canvas.height : 0, synced: clockOffset !== null,
@@ -118,7 +161,7 @@ function PaneportEngine(emit) {
   // ---------- clock sync ----------
 
   function ping() {
-    if (ws && ws.readyState === WebSocket.OPEN) ws.send('p:' + performance.now());
+    sendText('p:' + performance.now());
   }
 
   function onPong(text) {
@@ -233,14 +276,13 @@ function PaneportEngine(emit) {
   }
 
   function requestKeyframe() {
-    if (ws && ws.readyState === WebSocket.OPEN) ws.send('k');
+    sendText('k');
   }
 
-  function onFrame(buffer) {
-    const arrivedAt = performance.now();
-    const frame = PaneportProtocol.parseFrame(buffer);
+  function onFrame(bytes, arrivedAt) {
+    const frame = PaneportProtocol.parseFrame(bytes);
     if (!frame) return;
-    stats.bytes += buffer.byteLength;
+    stats.bytes += bytes.byteLength;
 
     if (frame.isKeyframe && !configured) {
       const found = PaneportProtocol.codecFromAnnexB(frame.payload);
@@ -269,12 +311,73 @@ function PaneportEngine(emit) {
 
   // ---------- connection ----------
 
-  function onHello(text) {
+  /**
+   * The Mac's hello carries a challenge. Answer it with proof that this browser knows its
+   * device secret; from then on both sides encrypt everything with this connection's keys.
+   */
+  function onHello(text, socket) {
     const hello = PaneportProtocol.parseHello(text);
-    if (hello && hello.protocol !== PaneportProtocol.VERSION) {
+    if (!hello) return;
+    if (hello.protocol !== PaneportProtocol.VERSION) {
+      refused = true;
       status('This page (protocol ' + PaneportProtocol.VERSION + ') doesn\'t match the Mac (protocol ' +
         hello.protocol + ', Paneport ' + hello.app + '). Reload the page, or open the Mac\'s address and save it again.');
+      socket.close();
+      return;
     }
+    const P = PaneportProtocol;
+    const challenge = P.hexToBytes(hello.challenge || '');
+    const nonce = P.randomBytes(16);
+    channelReady = (async () => {
+      const proof = await P.authProof(session.secret, challenge, nonce);
+      socket.send('a:' + JSON.stringify({ device: session.device, nonce: P.bytesToHex(nonce), proof: P.bytesToHex(proof) }));
+      return P.viewerChannel(await P.sessionKeys(session.secret, challenge, nonce));
+    })();
+    channelReady.then(ready => {
+      if (socket !== ws) return;
+      channel = ready;
+      status('');
+      for (let i = 0; i < 5; i++) setTimeout(ping, i * 100);   // quick first clock sync
+      clearInterval(pingTimer);
+      pingTimer = setInterval(ping, PING_INTERVAL_MS);
+    }, () => socket.close());
+  }
+
+  /** Plain text before authentication: the hello, or the Mac refusing this device. */
+  function onHandshake(text, socket) {
+    if (text.startsWith('h:')) onHello(text, socket);
+    else if (text.startsWith('x:')) {
+      refused = true;
+      emit({ type: 'unpaired' });
+    }
+  }
+
+  /** An encrypted message: decrypted as soon as it arrives, handled strictly in order. */
+  function onSecure(data, socket) {
+    if (!channelReady) { socket.close(); return; }
+    const arrivedAt = performance.now();
+    const opened = channelReady.then(ready => ready.open(new Uint8Array(data)));
+    receiveChain = receiveChain.then(() => opened).then(message => {
+      if (socket !== ws) return;
+      if (message.kind === PaneportProtocol.KIND_FRAME) onFrame(message.payload, arrivedAt);
+      else if (message.kind === PaneportProtocol.KIND_TEXT) onText(decoder8.decode(message.payload));
+    }, () => {
+      if (socket === ws) { status('a message from the Mac failed its check; reconnecting…'); socket.close(); }
+    });
+  }
+
+  function onText(text) {
+    if (text.startsWith('m:')) onPointerMove(text);
+    else if (text.startsWith('c:')) onPointerShape(text);
+    else if (text.startsWith('q:')) onPong(text);
+    else if (text.startsWith('o:')) onOptions(text);
+  }
+
+  /** What the Mac allows, such as using this PC's keyboard and mouse on it. */
+  function onOptions(text) {
+    let options = {};
+    try { options = JSON.parse(text.slice(2)); } catch (e) {}
+    emit({ type: 'options', control: options.control === true });
   }
 
   function connect() {
@@ -283,28 +386,28 @@ function PaneportEngine(emit) {
     clockSamples = [];
     clockOffset = null;
     lastRtt = null;
+    channel = channelReady = null;
+    receiveChain = Promise.resolve();
+    sendChain = Promise.resolve();
+    refused = false;
     status('connecting…');
 
-    ws = new WebSocket('ws://' + session.host + ':' + session.port);
-    ws.binaryType = 'arraybuffer';
-    ws.onopen = () => {
-      status('');
-      for (let i = 0; i < 5; i++) setTimeout(ping, i * 100);   // quick first clock sync
+    const socket = new WebSocket('ws://' + session.host + ':' + session.port);
+    ws = socket;
+    socket.binaryType = 'arraybuffer';
+    socket.onopen = () => status('checking this device with the Mac…');
+    socket.onclose = () => {
       clearInterval(pingTimer);
-      pingTimer = setInterval(ping, PING_INTERVAL_MS);
-    };
-    ws.onclose = () => {
-      clearInterval(pingTimer);
+      channel = null;
+      emit({ type: 'options', control: false });
+      if (socket !== ws) return;
+      if (refused) return;
       status('disconnected, retrying…');
       retryTimer = setTimeout(connect, RECONNECT_DELAY_MS);
     };
-    ws.onmessage = e => {
-      if (typeof e.data !== 'string') { onFrame(e.data); return; }
-      const text = e.data;
-      if (text.startsWith('m:')) onPointerMove(text);
-      else if (text.startsWith('c:')) onPointerShape(text);
-      else if (text.startsWith('q:')) onPong(text);
-      else if (text.startsWith('h:')) onHello(text);
+    socket.onmessage = e => {
+      if (typeof e.data === 'string') onHandshake(e.data, socket);
+      else onSecure(e.data, socket);
     };
   }
 
@@ -314,6 +417,7 @@ function PaneportEngine(emit) {
     clearInterval(pingTimer);
     clearInterval(statsTimer);
     if (ws) { ws.onclose = null; ws.close(); ws = null; }
+    channel = channelReady = null;
     if (decoder && decoder.state !== 'closed') decoder.close();
     decoder = null;
     canvas = ctx = null;
@@ -326,7 +430,10 @@ function PaneportEngine(emit) {
     if (message.type === 'start') {
       stop();
       if (typeof VideoDecoder === 'undefined') { emit({ type: 'unsupported' }); return; }
-      session = { host: message.host, port: message.port, name: message.name };
+      session = {
+        host: message.host, port: message.port, name: message.name,
+        device: message.device, secret: PaneportProtocol.hexToBytes(message.secret),
+      };
       canvas = message.canvas;
       ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
       pointerCanvas = message.pointer || null;
@@ -335,6 +442,8 @@ function PaneportEngine(emit) {
       connect();
     } else if (message.type === 'stop') {
       stop();
+    } else if (message.type === 'input') {
+      sendText(message.text);
     }
   };
 }
@@ -393,7 +502,12 @@ function newCanvases() {
 
 function startSession() {
   const { video, pointer } = newCanvases();
-  const message = { type: 'start', host: hostEl.value.trim().split(':')[0], port: current.port, name: current.name };
+  const credentials = loadCredentials(currentHost());
+  if (!credentials) { leave(); return; }
+  const message = {
+    type: 'start', host: currentHost().split(':')[0], port: current.port, name: current.name,
+    device: credentials.device, secret: credentials.secret,
+  };
   if (engineMode === 'worker') {
     message.canvas = video.transferControlToOffscreen();
     message.pointer = pointer.transferControlToOffscreen();
@@ -403,6 +517,11 @@ function startSession() {
     message.pointer = pointer;
     inlineEngine(message);
   }
+}
+
+function sendInput(text) {
+  if (engineMode === 'worker' && worker) worker.postMessage({ type: 'input', text });
+  else if (inlineEngine) inlineEngine({ type: 'input', text });
 }
 
 function stopSession() {
@@ -448,7 +567,7 @@ function renderStats(m) {
     pointerDiagnostics(m.pointerInfo) +
     'round trip   ' + ms(s.rtt) + '\n' +
     String(s.fps).padStart(3) + ' fps · ' + s.mbps.toFixed(1) + ' Mbit/s · ' + s.drops + ' dropped\n' +
-    '+ monitor lag (not measured) · S hides';
+    '+ monitor lag (not measured) · ' + (controlling ? 'keyboard and mouse go to the Mac · hold Esc to leave' : 'S hides');
 }
 
 /** One line saying whether pointer updates arrive and what the page does with them. */
@@ -472,14 +591,115 @@ function onEngineMessage(m) {
     }
   } else if (m.type === 'stats' && current) {
     renderStats(m);
+  } else if (m.type === 'options') {
+    setControl(m.control);
+  } else if (m.type === 'unpaired') {
+    forgetCredentials(currentHost());
+    pairingMessage = 'The Mac no longer knows this browser (it was removed or the Mac was reset). Pair it again.';
+    if (current) leave(); else renderPicker();
   }
 }
+
+// ---------- control: this PC's keyboard and mouse on the Mac ----------
+
+// When the Mac allows it, input over the screen goes to the Mac (docs/PROTOCOL.md, "Control").
+// Keys are named by position (KeyboardEvent.code); the Mac's keyboard layout decides what they
+// type. In fullscreen, Edge and Chrome let the page have keys like Esc and Ctrl+W (Keyboard
+// Lock); press and hold Esc to leave.
+let controlling = false;
+const heldButtons = new Set();
+
+function setControl(on) {
+  if (on === controlling) return;
+  controlling = on;
+  if (on && navigator.keyboard && navigator.keyboard.lock && document.fullscreenElement) {
+    navigator.keyboard.lock().catch(() => {});
+  } else if (!on && navigator.keyboard && navigator.keyboard.unlock) {
+    navigator.keyboard.unlock();
+  }
+  if (!on) heldButtons.clear();
+}
+
+/** A point in the window, in stream pixels (the picture is letterboxed, object-fit: contain). */
+function toStream(clientX, clientY, clamp) {
+  if (!current) return null;
+  const w = current.width, h = current.height;
+  const vw = window.innerWidth, vh = window.innerHeight;
+  const scale = Math.min(vw / w, vh / h);
+  let x = (clientX - (vw - w * scale) / 2) / scale;
+  let y = (clientY - (vh - h * scale) / 2) / scale;
+  if (clamp) {
+    x = Math.min(Math.max(x, 0), w - 1);
+    y = Math.min(Math.max(y, 0), h - 1);
+  } else if (x < 0 || y < 0 || x > w - 1 || y > h - 1) {
+    return null;
+  }
+  return { x, y };
+}
+
+const usingMac = () => controlling && current !== null;
+const MAC_BUTTONS = { 0: 0, 1: 2, 2: 1 };   // browser: left, middle, right → Mac: left, right, middle
+
+function sendMove(e) {
+  const p = toStream(e.clientX, e.clientY, heldButtons.size > 0);
+  if (p) sendInput('i:m,' + p.x.toFixed(1) + ',' + p.y.toFixed(1));
+  return p;
+}
+
+document.addEventListener('pointermove', e => {
+  if (!usingMac()) return;
+  const events = e.getCoalescedEvents ? e.getCoalescedEvents() : [];
+  sendMove(events.length ? events[events.length - 1] : e);
+});
+
+document.addEventListener('pointerdown', e => {
+  if (!usingMac() || !(e.button in MAC_BUTTONS)) return;
+  e.preventDefault();
+  if (!sendMove(e)) return;   // a click in the black bars
+  heldButtons.add(e.button);
+  if (e.target.setPointerCapture) { try { e.target.setPointerCapture(e.pointerId); } catch (err) {} }
+  sendInput('i:b,' + MAC_BUTTONS[e.button] + ',1');
+});
+
+document.addEventListener('pointerup', e => {
+  if (!usingMac() || !heldButtons.has(e.button)) return;
+  e.preventDefault();
+  sendMove(e);
+  heldButtons.delete(e.button);
+  sendInput('i:b,' + MAC_BUTTONS[e.button] + ',0');
+});
+
+document.addEventListener('contextmenu', e => { if (usingMac()) e.preventDefault(); });
+
+document.addEventListener('wheel', e => {
+  if (!usingMac()) return;
+  e.preventDefault();
+  const unit = e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? window.innerHeight : 1;   // lines, pages
+  sendInput('i:w,' + (e.deltaX * unit).toFixed(1) + ',' + (e.deltaY * unit).toFixed(1));
+}, { passive: false });
+
+function onKey(e, down) {
+  if (!usingMac() || !e.code) return false;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  sendInput('i:k,' + (!down ? 0 : e.repeat ? 2 : 1) + ',' + e.code);
+  return true;
+}
+
+window.addEventListener('keydown', e => { onKey(e, true); }, true);
+window.addEventListener('keyup', e => { onKey(e, false); }, true);
+window.addEventListener('blur', () => {
+  if (!usingMac()) return;
+  heldButtons.clear();
+  sendInput('i:r');
+});
 
 // ---------- display picker ----------
 
 function renderPicker() {
   const box = document.getElementById('buttons');
   box.textContent = '';
+  if (!loadCredentials(currentHost())) { renderPairing(box); return; }
   if (!displays.length) { box.textContent = 'No displays are streaming. Press Start on the Mac.'; return; }
   for (const d of displays) {
     const button = document.createElement('button');
@@ -491,6 +711,99 @@ function renderPicker() {
     button.onclick = () => begin(d);
     box.appendChild(button);
   }
+}
+
+// ---------- pairing ----------
+
+let pairingMessage = '';
+
+/** The form that pairs this browser with the Mac, shown in place of the display buttons. */
+function renderPairing(box) {
+  const form = document.createElement('form');
+  form.style.cssText = 'display:flex;flex-direction:column;gap:12px;align-items:center';
+
+  const intro = document.createElement('div');
+  intro.className = 'hint';
+  intro.textContent = 'First, pair this browser with the Mac: on the Mac, open Paneport → Connect → ' +
+    '"Pair a Device…" and type the code it shows.';
+
+  const code = document.createElement('input');
+  code.placeholder = 'XXXX-XXXX-XXXX-XXXX';
+  code.autocomplete = 'off';
+  code.spellcheck = false;
+  code.style.cssText = 'width:14em;text-align:center;letter-spacing:.08em;font-family:ui-monospace,Consolas,monospace';
+
+  const name = document.createElement('input');
+  name.value = 'Browser on ' + (navigator.userAgent.includes('Windows') ? 'Windows PC' : 'this computer');
+  name.title = 'How this browser is listed on the Mac';
+
+  const button = document.createElement('button');
+  button.className = 'display';
+  button.type = 'submit';
+  button.textContent = 'Pair';
+
+  const message = document.createElement('div');
+  message.className = 'hint';
+  message.style.color = '#fc6';
+  message.textContent = pairingMessage;
+
+  const label = (text, input) => {
+    const l = document.createElement('label');
+    l.className = 'hint';
+    l.append(text + ' ', input);
+    return l;
+  };
+  form.append(intro, label('Code', code), label('Name', name), button, message);
+  form.onsubmit = async e => {
+    e.preventDefault();
+    button.disabled = true;
+    message.textContent = 'Pairing…';
+    try {
+      await pair(currentHost(), code.value, name.value);
+      pairingMessage = '';
+      renderPicker();
+    } catch (err) {
+      message.textContent = err.message;
+      button.disabled = false;
+    }
+  };
+  box.appendChild(form);
+  code.focus();
+}
+
+/** Asks the Mac to pair, proving this browser has the code, and keeps the secret it sends back. */
+async function pair(host, code, name) {
+  const P = PaneportProtocol;
+  if (!(window.crypto && crypto.subtle)) {
+    throw new Error('This page can\'t pair from a plain network address. Save it (Ctrl+S) and open the saved file.');
+  }
+  if (P.normalizeCode(code).length !== 16) throw new Error('The code has 16 letters and digits.');
+  const key = await P.pairKey(code);
+  const nonce = P.randomBytes(16);
+  const proof = await P.pairProof(key, nonce);
+  const query = '?name=' + encodeURIComponent(name) + '&nonce=' + P.bytesToHex(nonce) + '&proof=' + P.bytesToHex(proof);
+  let response;
+  try {
+    response = await fetch('http://' + host + '/pair' + query, { cache: 'no-store' });
+  } catch (e) {
+    throw new Error('Can\'t reach the Mac at ' + host + '.');
+  }
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const reasons = {
+      'wrong-code': 'That code doesn\'t match the one on the Mac. Check it and try again.',
+      'too-many-attempts': 'Too many wrong codes. Get a new code on the Mac.',
+      'no-code': 'The Mac isn\'t showing a code (or it expired). Press "Pair a Device…" on the Mac.',
+    };
+    throw new Error(reasons[body.error] || 'The Mac refused to pair (' + response.status + ').');
+  }
+  let secret;
+  try {
+    secret = await P.openSealedSecret(key, P.hexToBytes(body.sealNonce), P.hexToBytes(body.sealed), body.device);
+  } catch (e) {
+    throw new Error('The Mac\'s answer didn\'t check out. Try again with a new code.');
+  }
+  saveCredentials(host, { device: body.device, secret: P.bytesToHex(secret) });
 }
 
 /** Offers the Windows app when the Mac has one to download. */
@@ -532,6 +845,7 @@ hostEl.addEventListener('change', () => {
 
 function begin(display) {
   if (!('VideoDecoder' in window)) return;
+  if (!loadCredentials(currentHost())) { renderPicker(); return; }
   current = display;
   saveHost(hostEl.value.trim());
   panel.classList.add('hidden');
@@ -542,6 +856,8 @@ function begin(display) {
 }
 
 function leave() {
+  if (controlling) sendInput('i:r');
+  setControl(false);
   current = null;
   stopSession();
   statusEl.textContent = '';

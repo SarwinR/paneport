@@ -45,12 +45,14 @@ flowchart TB
 | `Sources/Paneport/Display` | Creating virtual displays, listing screens, arrangement and snapping. |
 | `Sources/Paneport/Streaming` | Capture, encoding, Annex B conversion, the wire protocol, the WebSocket server. |
 | `Sources/Paneport/Pointer` | Sending the pointer separately: tracking, shape capture, pure maths. |
-| `Sources/Paneport/Web` | HTTP server, served files, network addresses. |
+| `Sources/Paneport/Input` | Control from the PC: input messages, the key map, posting events. |
+| `Sources/Paneport/Security` | Pairing codes, paired devices (in the keychain), encryption and signatures. |
+| `Sources/Paneport/Web` | HTTP server, served files, network addresses, answering the Windows app's searches. |
 | `Sources/Paneport/Support` | Logging, the host clock, user-facing errors. |
 | `Sources/Paneport/UI` | SwiftUI views: the settings window, its tabs, the menu bar menu. |
 | `Sources/Paneport/Resources/receiver` | The browser page: `index.html`, `protocol.js`, `receiver.js`. |
 | `windows` | The Windows app; see [windows/README.md](../windows/README.md). |
-| `Tests` | Swift unit tests and the browser page's Node tests. |
+| `Tests` | Swift unit tests, the browser page's Node tests, and shared security test data (`vectors`). |
 
 ## The Mac app
 
@@ -103,6 +105,9 @@ without waiting for the monitor's refresh.
 - **Measured, not guessed.** Frames carry capture and send times on the Mac's clock. Viewers
   sync their clock with ping and pong, using the fastest round trip, and report each stage's
   delay back to the Mac every second.
+- **Paired, then encrypted.** A short code shown on the Mac pairs each device once; every
+  connection then proves the device's secret and gets fresh AES-GCM keys. The three sides
+  share one set of test data so they can't drift. Details in [PROTOCOL.md](PROTOCOL.md#security).
 - **One release for all parts.** The Windows app is bundled inside the Mac app and downloaded
   from it, so a PC always gets the version that matches its Mac.
 

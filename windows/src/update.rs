@@ -1,54 +1,43 @@
-//! Keeping the receiver in step with the Mac: it downloads newer versions from the Mac itself.
+//! Keeping this app in step with the Mac: newer versions are downloaded from the Mac itself,
+//! and installed only if the Mac's signature on them checks out with this PC's secret.
 
-use crate::api::{MacClient, VersionInfo};
-use crate::config::prompt;
-use crate::protocol::{is_newer, PROTOCOL_VERSION};
+use crate::api::{Download, MacClient, VersionInfo};
+use crate::config::Pairing;
+use crate::crypto;
+use crate::protocol::is_newer;
 use std::path::PathBuf;
 use std::process::Command;
 
-const OUR_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const OUR_VERSION: &str = env!("CARGO_PKG_VERSION");
+const SIGNATURE_PATH: &str = "/download/windows.sig";
 
-/// Offers (or, when this version can't talk to the Mac, performs) an update from the Mac,
-/// then fails if the two still don't speak the same protocol.
-pub fn check(mac: &MacClient, info: &VersionInfo) -> Result<(), String> {
-    let compatible = info.protocol_version == PROTOCOL_VERSION;
-    if let Some(download) = &info.windows_receiver {
-        if is_newer(&download.version, OUR_VERSION) {
-            let update = if compatible {
-                let answer = prompt(&format!(
-                    "Version {} is available from the Mac (you have {OUR_VERSION}). Update now? [Y/n] ",
-                    download.version
-                ));
-                !answer.eq_ignore_ascii_case("n")
-            } else {
-                println!(
-                    "This version can't talk to the Mac's Paneport {}. Updating to {}…",
-                    info.app_version, download.version
-                );
-                true
-            };
-            if update {
-                let bytes = mac.get(&download.path).map_err(|e| format!("Download failed: {e}"))?;
-                install_and_restart(&bytes)?;
-            }
-        }
-    }
-    if !compatible {
-        return Err(format!(
-            "This app (protocol {PROTOCOL_VERSION}) doesn't match the Mac's Paneport {} (protocol {}).\n\
-             Use the receiver from the same Paneport release: open the Mac's address in a browser to download it.",
-            info.app_version, info.protocol_version
-        ));
-    }
-    Ok(())
+/// The Mac's copy of this app, if it's newer than this one.
+pub fn available(info: &VersionInfo) -> Option<&Download> {
+    info.windows_receiver.as_ref().filter(|download| is_newer(&download.version, OUR_VERSION))
 }
 
-/// Replaces the running executable with `bytes` and starts the new one with the same arguments.
-/// Windows lets a running .exe be renamed, but not overwritten.
-fn install_and_restart(bytes: &[u8]) -> Result<(), String> {
+/// Downloads the update, checks the Mac's signature on it, installs it and restarts.
+/// Only returns if something went wrong.
+pub fn install(mac: &MacClient, download: &Download, pairing: &Pairing) -> Result<(), String> {
+    let secret = crypto::from_hex(&pairing.secret).ok_or("The saved pairing is damaged; pair again.")?;
+    let bytes = mac.get(&download.path).map_err(|e| format!("Download failed: {e}"))?;
+    let nonce = crypto::random_bytes::<16>();
+    let signature = mac
+        .signature(SIGNATURE_PATH, pairing, &nonce)
+        .map_err(|e| format!("Couldn't get the update's signature: {e}"))?;
+    if !crypto::verify_signature(&secret, "paneport update", &nonce, &bytes, &signature) {
+        return Err("The update's signature didn't check out, so it wasn't installed.".into());
+    }
     if !bytes.starts_with(b"MZ") {
         return Err("The download isn't a Windows program; not installing it.".into());
     }
+    log!("Installing version {} from the Mac", download.version);
+    install_and_restart(&bytes)
+}
+
+/// Replaces the running executable with `bytes` and starts the new one.
+/// Windows lets a running .exe be renamed, but not overwritten.
+fn install_and_restart(bytes: &[u8]) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let (new, old) = sibling_paths(&exe);
     std::fs::write(&new, bytes).map_err(|e| format!("Couldn't save the update: {e}"))?;
@@ -58,10 +47,7 @@ fn install_and_restart(bytes: &[u8]) -> Result<(), String> {
         let _ = std::fs::rename(&old, &exe); // put the original back
         return Err(format!("Couldn't install the update: {e}"));
     }
-    Command::new(&exe)
-        .args(std::env::args().skip(1))
-        .spawn()
-        .map_err(|e| format!("Updated, but couldn't restart: {e}. Start it again."))?;
+    Command::new(&exe).spawn().map_err(|e| format!("Updated, but couldn't restart: {e}. Start it again."))?;
     std::process::exit(0);
 }
 

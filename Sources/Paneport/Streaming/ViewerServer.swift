@@ -2,6 +2,11 @@ import Foundation
 import Network
 
 /// WebSocket server for the viewers of one display.
+///
+/// A new viewer only gets plain-text handshake messages until it is `authenticate`d; after
+/// that, everything to and from it goes through its own `SecureChannel`, and only then does
+/// it receive video and pointer updates.
+///
 /// Everything, callbacks included, runs on the queue passed to `init`.
 final class ViewerServer {
     final class Viewer {
@@ -10,10 +15,27 @@ final class ViewerServer {
         fileprivate var framesInFlight = 0
         /// Delta frames are useless until the viewer has the keyframe they build on.
         fileprivate var waitingForKeyframe = true
+        fileprivate var channel: SecureChannel?
+
+        /// Identifies the viewer to the input injector.
+        let id = UUID().uuidString
+        /// The challenge sent in this viewer's hello.
+        var challenge = Data()
+        /// The paired device this viewer proved to be; nil until then.
+        fileprivate(set) var deviceID: String?
+
+        var isAuthenticated: Bool { channel != nil }
 
         fileprivate init(_ connection: NWConnection) {
             self.connection = connection
         }
+    }
+
+    enum Message {
+        /// Plain text from a viewer that hasn't authenticated yet.
+        case handshake(String)
+        /// A decrypted message from an authenticated viewer.
+        case secure(PaneportCrypto.Kind, Data)
     }
 
     struct BroadcastResult {
@@ -27,10 +49,12 @@ final class ViewerServer {
     static let maxFramesInFlight = 4
 
     var onViewerJoined: ((Viewer) -> Void)?
+    var onViewerLeft: ((Viewer) -> Void)?
     var onViewerCountChanged: ((Int) -> Void)?
-    var onMessage: ((String, Viewer) -> Void)?
+    var onMessage: ((Message, Viewer) -> Void)?
 
-    var viewerCount: Int { viewers.count }
+    /// Viewers that have authenticated, which are the ones that receive video.
+    var viewerCount: Int { viewers.filter(\.isAuthenticated).count }
 
     private let port: Int
     private let queue: DispatchQueue
@@ -62,17 +86,47 @@ final class ViewerServer {
         viewers.removeAll()
     }
 
-    func send(text: String, to viewer: Viewer) {
+    /// Switches a viewer to its encrypted channel; from now on it receives video and pointer.
+    func authenticate(_ viewer: Viewer, deviceID: String, channel: SecureChannel) {
+        viewer.deviceID = deviceID
+        viewer.channel = channel
+        onViewerCountChanged?(viewerCount)
+    }
+
+    /// Closes the connections of a device that was unpaired.
+    func disconnect(deviceID: String) {
+        for viewer in viewers where viewer.deviceID == deviceID {
+            close(viewer)
+        }
+    }
+
+    func close(_ viewer: Viewer) {
+        viewer.connection.cancel()
+    }
+
+    /// Only for the hello; everything else goes through `send(text:to:)`.
+    func sendHandshake(_ text: String, to viewer: Viewer) {
         send(Data(text.utf8), opcode: .text, to: viewer)
     }
 
+    /// Sends a plain-text refusal, then closes the connection once it's out.
+    func refuse(_ viewer: Viewer, with text: String) {
+        send(Data(text.utf8), opcode: .text, to: viewer) { viewer.connection.cancel() }
+    }
+
+    func send(text: String, to viewer: Viewer) {
+        sendSecure(.text, Data(text.utf8), to: viewer)
+    }
+
     func broadcast(text: String) {
-        for viewer in viewers { send(text: text, to: viewer) }
+        for viewer in viewers where viewer.isAuthenticated {
+            send(text: text, to: viewer)
+        }
     }
 
     func broadcast(frame: Data, isKeyframe: Bool) -> BroadcastResult {
         var result = BroadcastResult()
-        for viewer in viewers {
+        for viewer in viewers where viewer.isAuthenticated {
             if viewer.waitingForKeyframe && !isKeyframe { continue }
             if viewer.framesInFlight > Self.maxFramesInFlight {
                 viewer.waitingForKeyframe = true
@@ -83,7 +137,7 @@ final class ViewerServer {
             viewer.framesInFlight += 1
             result.deliveredToAny = true
             // Completions run on `queue`, the connection's queue.
-            send(frame, opcode: .binary, to: viewer) { viewer.framesInFlight -= 1 }
+            sendSecure(.frame, frame, to: viewer) { viewer.framesInFlight -= 1 }
         }
         return result
     }
@@ -97,7 +151,6 @@ final class ViewerServer {
             switch state {
             case .ready:
                 self.viewers.append(viewer)
-                self.onViewerCountChanged?(self.viewers.count)
                 self.onViewerJoined?(viewer)
                 self.receive(from: viewer)
             case .failed, .cancelled:
@@ -113,7 +166,8 @@ final class ViewerServer {
         viewer.connection.stateUpdateHandler = nil   // breaks the handler → viewer → connection cycle
         guard let index = viewers.firstIndex(where: { $0 === viewer }) else { return }
         viewers.remove(at: index)
-        onViewerCountChanged?(viewers.count)
+        onViewerLeft?(viewer)
+        onViewerCountChanged?(viewerCount)
     }
 
     private func receive(from viewer: Viewer) {
@@ -123,16 +177,40 @@ final class ViewerServer {
                 viewer.connection.cancel()
                 return
             }
-            if let metadata = context?.protocolMetadata(definition: NWProtocolWebSocket.definition)
-                as? NWProtocolWebSocket.Metadata, metadata.opcode == .close {
+            let opcode = (context?.protocolMetadata(definition: NWProtocolWebSocket.definition)
+                as? NWProtocolWebSocket.Metadata)?.opcode
+            if opcode == .close {
                 viewer.connection.cancel()
                 return
             }
-            if let data {
-                self.onMessage?(String(decoding: data, as: UTF8.self), viewer)
+            if let data, !self.deliver(data, opcode: opcode, from: viewer) {
+                viewer.connection.cancel()
+                return
             }
             self.receive(from: viewer)
         }
+    }
+
+    /// Returns false when the message breaks the protocol and the connection should close.
+    private func deliver(_ data: Data, opcode: NWProtocolWebSocket.Opcode?, from viewer: Viewer) -> Bool {
+        guard let channel = viewer.channel else {
+            // Before authentication only plain-text handshake messages are allowed.
+            guard opcode == .text else { return false }
+            onMessage?(.handshake(String(decoding: data, as: UTF8.self)), viewer)
+            return true
+        }
+        guard opcode == .binary, let opened = try? channel.open(data) else { return false }
+        onMessage?(.secure(opened.kind, opened.payload), viewer)
+        return true
+    }
+
+    private func sendSecure(_ kind: PaneportCrypto.Kind, _ payload: Data, to viewer: Viewer,
+                            completion: (() -> Void)? = nil) {
+        guard let channel = viewer.channel, let sealed = try? channel.seal(kind: kind, payload: payload) else {
+            completion?()
+            return
+        }
+        send(sealed, opcode: .binary, to: viewer, completion: completion)
     }
 
     private func send(_ data: Data, opcode: NWProtocolWebSocket.Opcode, to viewer: Viewer,

@@ -1,0 +1,55 @@
+{
+  "pairing": {
+    "code": "7K3M-9QXR-T2VW-4HZN",
+    "typedCode": "7k3m 9qxr t2vw 4hzn",
+    "normalizedCode": "7K3M9QXRT2VW4HZN",
+    "pairKey": "4f3129ef909abf6fbb13e02ed1c64487a7e0d14e3ff85a7efcf6f4de953a1865",
+    "nonce": "6465666768696a6b6c6d6e6f70717273",
+    "proof": "bdcd1eb52a91c82966a971aecb2ea915256a9cfd05caaff786237216fbff9a22",
+    "deviceId": "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+    "deviceSecret": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "sealNonce": "c8c9cacbcccdcecfd0d1d2d3",
+    "sealed": "efbc74d9b5d7444cffb0638b1b42b526bbdb5d57c48705aeeeec6ac48641143e197c78c687553d5406868c9642134716"
+  },
+  "session": {
+    "deviceSecret": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "challenge": "101112131415161718191a1b1c1d1e1f",
+    "nonce": "303132333435363738393a3b3c3d3e3f",
+    "proof": "9b46099d63cfc6ee94ce67e45aed46fbf22353e5205e71eb3d41114acb7a2084",
+    "macToViewerKey": "0fef9180c78458071ca10ae10b4c41edb0c2fec017a4b681e543cacf12e8c5c1",
+    "viewerToMacKey": "1f90112726d21521cc00c80de56094ed80d40e134e53e3aaa086da136ed54a2c"
+  },
+  "messages": [
+    {
+      "description": "text, Mac to viewer, first message",
+      "direction": "macToViewer",
+      "counter": 0,
+      "kind": 1,
+      "payload": "6d3a31302e302c32302e352c312c313233",
+      "sealed": "00000000000000006c8262bd0b55d11a529f50d447b028c3474fea7543f71517da99b66389e96a60f773"
+    },
+    {
+      "description": "video frame, Mac to viewer, second message",
+      "direction": "macToViewer",
+      "counter": 1,
+      "kind": 0,
+      "payload": "0100000000000000000000000000000000000000016588",
+      "sealed": "0000000000000001b362b482f1a556deb96f9feea28a6f891474f69dd9a75abe2bd4a2ffe4d78920dd3a763bb82fd00d"
+    },
+    {
+      "description": "text, viewer to Mac, first message",
+      "direction": "viewerToMac",
+      "counter": 0,
+      "kind": 1,
+      "payload": "703a31322e35",
+      "sealed": "00000000000000002494c64d932605bddcc639383cc593c8726676068e741a"
+    }
+  ],
+  "signatures": {
+    "deviceSecret": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "nonce": "404142434445464748494a4b4c4d4e4f",
+    "content": "72756e2829",
+    "script": "303c54be49bc9c9617ee6a38d4078f9a1a89671801dd9f69a89a2b557e04d280",
+    "update": "bfefa248bcd34ddc04d70d16d08901cb742cdf043b470f4253d1b1d6314c06bd"
+  }
+}

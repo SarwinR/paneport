@@ -4,7 +4,7 @@
 //! `rustc --edition 2021 --test src/protocol.rs && ./protocol`, or `cargo test`.
 
 /// Must match `WireProtocol.version` on the Mac.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Flag (1) + capture time (8) + send time (8).
 pub const FRAME_HEADER_SIZE: usize = 17;
