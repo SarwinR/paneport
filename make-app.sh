@@ -3,6 +3,7 @@
 #
 #   ./make-app.sh            release build
 #   VERSION=1.2.0 ./make-app.sh
+#   AD_HOC=1 ./make-app.sh   sign ad hoc (always the case on CI)
 #
 # Keep APP_NAME and BUNDLE_ID in sync with Sources/Paneport/App/AppInfo.swift.
 set -euo pipefail
@@ -77,6 +78,16 @@ create_identity() {
     echo "Could not create the signing identity; falling back to an ad-hoc signature."
   rm -rf "$tmp"
 }
+
+# On CI there's nobody to answer the keychain's permission dialog, and nothing to keep
+# permissions for, so sign ad hoc there. (GitHub Actions sets CI=true.)
+if [ "${CI:-}" = "true" ] || [ -n "${AD_HOC:-}" ]; then
+  codesign --force --deep --sign - "$APP"
+  echo "Signed ad hoc."
+  echo
+  echo "Built $APP ($VERSION)"
+  exit 0
+fi
 
 has_identity || create_identity
 
