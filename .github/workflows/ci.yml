@@ -31,8 +31,6 @@ jobs:
         run: swift build -c release
       - name: Unit tests
         run: swift test
-      - name: Package the app
-        run: ./make-app.sh
 
   receiver-page:
     name: Viewer page (Node)
@@ -80,3 +78,24 @@ jobs:
         with:
           name: PaneportReceiver
           path: windows/target/release/PaneportReceiver.exe
+
+  mac-package:
+    name: Mac app (download)
+    # Packages the app with this run's Windows receiver inside, like a release, so every run
+    # has both apps to download and try.
+    needs: windows-receiver
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: PaneportReceiver
+          path: windows/dist
+      - name: Package the app
+        run: ./make-app.sh
+      - name: Zip it
+        run: ditto -c -k --keepParent build/Paneport.app build/Paneport-mac.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Paneport-mac
+          path: build/Paneport-mac.zip
